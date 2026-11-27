@@ -1,0 +1,9 @@
+node_modules/
+dist/
+build-test/
+*.sqlite*
+.env
+.env.*
+!.env.example
+*.tar
+*.tar.gz

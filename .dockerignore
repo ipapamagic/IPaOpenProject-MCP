@@ -1,0 +1,10 @@
+node_modules
+dist
+build-test
+.git
+deploy
+test
+*.sqlite*
+.env
+.env.*
+*.tar*

@@ -1,0 +1,513 @@
+import express, { type Request, type Response, type Router } from "express";
+import { rateLimit } from "express-rate-limit";
+import type { Config } from "./config.js";
+import { upstreamConfigured, urls } from "./config.js";
+import { hashToken, randomToken, safeEqual, Sealer, sha256b64url, verifyPkceS256 } from "./crypto.js";
+import { now, Store, type ClientRow, type PendingAuthRow } from "./db.js";
+import type { Logger } from "./log.js";
+import { OpenProjectClient, UpstreamApiError, UpstreamAuthError } from "./openproject.js";
+
+/** The only scope offered in the first (read-only) release. */
+export const READ_SCOPE = "openproject:read";
+export const SUPPORTED_SCOPES = [READ_SCOPE];
+
+const CSRF_COOKIE = "opmcp_csrf";
+
+export function normalizeResource(r: string): string {
+  return r.replace(/\/+$/, "");
+}
+
+export function protectedResourceMetadata(cfg: Config) {
+  const u = urls(cfg);
+  return {
+    resource: u.resource,
+    authorization_servers: [u.issuer],
+    scopes_supported: SUPPORTED_SCOPES,
+    bearer_methods_supported: ["header"],
+    resource_name: "OpenProject MCP (read-only)",
+  };
+}
+
+export function authorizationServerMetadata(cfg: Config) {
+  const u = urls(cfg);
+  return {
+    issuer: u.issuer,
+    authorization_endpoint: u.authorize,
+    token_endpoint: u.token,
+    revocation_endpoint: u.revoke,
+    ...(cfg.allowDynamicClientRegistration ? { registration_endpoint: u.register } : {}),
+    scopes_supported: SUPPORTED_SCOPES,
+    response_types_supported: ["code"],
+    response_modes_supported: ["query"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
+    token_endpoint_auth_methods_supported: ["none", "client_secret_basic", "client_secret_post"],
+    revocation_endpoint_auth_methods_supported: ["none", "client_secret_basic", "client_secret_post"],
+    code_challenge_methods_supported: ["S256"],
+    authorization_response_iss_parameter_supported: true,
+  };
+}
+
+// ---------- helpers ----------
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const FORBIDDEN_SCHEMES = new Set(["javascript:", "data:", "file:", "vbscript:", "blob:", "about:"]);
+
+/** Validates a redirect URI at registration time. Returns an error string or null. */
+export function checkRedirectUri(raw: unknown, cfg: Config): string | null {
+  if (typeof raw !== "string" || raw.length > 2000) return "redirect_uri must be a string";
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return "redirect_uri must be an absolute URI";
+  }
+  if (u.hash) return "redirect_uri must not contain a fragment";
+  if (cfg.redirectUriAllowlist.length > 0) {
+    return cfg.redirectUriAllowlist.some((p) => raw.startsWith(p)) ? null : "redirect_uri not in allowlist";
+  }
+  if (FORBIDDEN_SCHEMES.has(u.protocol)) return "redirect_uri scheme not allowed";
+  if (u.protocol === "http:" && !LOOPBACK_HOSTS.has(u.hostname)) return "http redirect_uri allowed only for loopback";
+  if (u.username || u.password) return "redirect_uri must not contain credentials";
+  return null;
+}
+
+/** Exact match, except loopback URIs where the port may vary (RFC 8252 §7.3). */
+export function redirectMatches(registered: string[], candidate: string): boolean {
+  if (registered.includes(candidate)) return true;
+  let c: URL;
+  try {
+    c = new URL(candidate);
+  } catch {
+    return false;
+  }
+  if (c.protocol !== "http:" || !LOOPBACK_HOSTS.has(c.hostname)) return false;
+  return registered.some((r) => {
+    try {
+      const u = new URL(r);
+      return (
+        u.protocol === "http:" &&
+        u.hostname === c.hostname &&
+        u.pathname === c.pathname &&
+        u.search === c.search
+      );
+    } catch {
+      return false;
+    }
+  });
+}
+
+function esc(s: string): string {
+  return s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of (req.headers.cookie ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function htmlHeaders(res: Response) {
+  res.set({
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    Pragma: "no-cache",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+  });
+}
+
+function page(res: Response, status: number, title: string, body: string) {
+  htmlHeaders(res);
+  res.status(status).send(`<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
+<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;color:#1f2937}
+.card{border:1px solid #d1d5db;border-radius:12px;padding:1.5rem}h1{font-size:1.25rem}code{background:#f3f4f6;padding:.1rem .3rem;border-radius:4px;word-break:break-all}
+ul{padding-left:1.2rem}.row{display:flex;gap:.75rem;margin-top:1.5rem}button{flex:1;padding:.7rem;border-radius:8px;border:1px solid #9ca3af;font-size:1rem;cursor:pointer;background:#fff}
+button.primary{background:#1d4ed8;color:#fff;border-color:#1d4ed8}.muted{color:#6b7280;font-size:.875rem}</style></head>
+<body><div class="card">${body}</div></body></html>`);
+}
+
+function errorPage(res: Response, status: number, message: string) {
+  page(res, status, "授權錯誤", `<h1>無法完成授權</h1><p>${esc(message)}</p>`);
+}
+
+function redirectWithParams(res: Response, target: string, params: Record<string, string | null | undefined>) {
+  const u = new URL(target);
+  for (const [k, v] of Object.entries(params)) if (v != null) u.searchParams.set(k, v);
+  res.set("Cache-Control", "no-store");
+  res.redirect(303, u.toString());
+}
+
+function oauthError(res: Response, status: number, error: string, description?: string) {
+  res.set({ "Cache-Control": "no-store", Pragma: "no-cache" });
+  if (status === 401) res.set("WWW-Authenticate", 'Basic realm="mcp-auth"');
+  res.status(status).json({ error, ...(description ? { error_description: description } : {}) });
+}
+
+function parseScope(raw: unknown): string | null {
+  if (raw === undefined || raw === "") return READ_SCOPE;
+  if (typeof raw !== "string") return null;
+  const parts = [...new Set(raw.split(" ").filter(Boolean))];
+  if (parts.length === 0) return READ_SCOPE;
+  return parts.every((s) => SUPPORTED_SCOPES.includes(s)) ? parts.join(" ") : null;
+}
+
+/** Authenticates the client at the token/revocation endpoints. */
+function authenticateClient(store: Store, req: Request): { client?: ClientRow; error?: string } {
+  let id: string | undefined;
+  let secret: string | undefined;
+  const auth = req.headers.authorization;
+  if (auth?.startsWith("Basic ")) {
+    const dec = Buffer.from(auth.slice(6), "base64").toString("utf8");
+    const i = dec.indexOf(":");
+    if (i < 0) return { error: "invalid_client" };
+    id = decodeURIComponent(dec.slice(0, i));
+    secret = decodeURIComponent(dec.slice(i + 1));
+  } else {
+    id = typeof req.body?.client_id === "string" ? req.body.client_id : undefined;
+    secret = typeof req.body?.client_secret === "string" ? req.body.client_secret : undefined;
+  }
+  if (!id) return { error: "invalid_client" };
+  const client = store.getClient(id);
+  if (!client) return { error: "invalid_client" };
+  if (client.token_endpoint_auth_method === "none") {
+    return secret ? { error: "invalid_client" } : { client };
+  }
+  if (!secret || !client.client_secret_hash || !safeEqual(hashToken(secret), client.client_secret_hash)) {
+    return { error: "invalid_client" };
+  }
+  return { client };
+}
+
+// ---------- router ----------
+
+export interface OAuthDeps {
+  cfg: Config;
+  store: Store;
+  op: OpenProjectClient;
+  log: Logger;
+}
+
+export function issueTokens(store: Store, cfg: Config, a: { client_id: string; user_id: string; scope: string; resource: string; family_id?: string }) {
+  const access = "opmcp_at_" + randomToken(32);
+  const refresh = "opmcp_rt_" + randomToken(32);
+  const family = a.family_id ?? randomToken(16);
+  const base = { client_id: a.client_id, user_id: a.user_id, scope: a.scope, resource: a.resource, family_id: family };
+  store.insertToken({ ...base, token_hash: hashToken(access), kind: "access", expires_at: now() + cfg.accessTokenTtlSec });
+  store.insertToken({ ...base, token_hash: hashToken(refresh), kind: "refresh", expires_at: now() + cfg.refreshTokenTtlSec });
+  return {
+    access_token: access,
+    token_type: "Bearer",
+    expires_in: cfg.accessTokenTtlSec,
+    refresh_token: refresh,
+    scope: a.scope,
+  };
+}
+
+export function createOAuthRouter({ cfg, store, op, log }: OAuthDeps): Router {
+  const r = express.Router();
+  const u = urls(cfg);
+  const sealer = new Sealer(cfg.encryptionKey);
+  const cookieBase = `Path=${cfg.authPath}/; HttpOnly; SameSite=Lax${cfg.publicBaseUrl.startsWith("https:") ? "; Secure" : ""}`;
+
+  const limiter = (limit: number) =>
+    rateLimit({ windowMs: 60_000, limit, standardHeaders: "draft-8", legacyHeaders: false, message: { error: "rate_limited" } });
+
+  const form = express.urlencoded({ extended: false, limit: "16kb" });
+  const json = express.json({ limit: "16kb" });
+
+  const cors = (_req: Request, res: Response, next: () => void) => {
+    res.set({
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Authorization, Content-Type, MCP-Protocol-Version",
+      "Access-Control-Max-Age": "600",
+    });
+    next();
+  };
+
+  // ---- metadata ----
+  r.options(["/.well-known/oauth-authorization-server", "/.well-known/openid-configuration", "/.well-known/oauth-protected-resource", "/register", "/token", "/revoke"], cors, (_req, res) => {
+    res.sendStatus(204);
+  });
+  r.get(["/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"], cors, (_req, res) => {
+    res.set("Cache-Control", "public, max-age=300").json(authorizationServerMetadata(cfg));
+  });
+  r.get("/.well-known/oauth-protected-resource", cors, (_req, res) => {
+    res.set("Cache-Control", "public, max-age=300").json(protectedResourceMetadata(cfg));
+  });
+
+  // ---- dynamic client registration (RFC 7591) ----
+  r.post("/register", cors, limiter(20), json, (req, res) => {
+    if (!cfg.allowDynamicClientRegistration) return oauthError(res, 403, "access_denied", "dynamic registration disabled");
+    const b = (req.body ?? {}) as Record<string, unknown>;
+    const redirectUris = b.redirect_uris;
+    if (!Array.isArray(redirectUris) || redirectUris.length === 0 || redirectUris.length > 10) {
+      return oauthError(res, 400, "invalid_redirect_uri", "redirect_uris must be a non-empty array (max 10)");
+    }
+    for (const ru of redirectUris) {
+      const err = checkRedirectUri(ru, cfg);
+      if (err) return oauthError(res, 400, "invalid_redirect_uri", err);
+    }
+    const method = (b.token_endpoint_auth_method ?? "none") as string;
+    if (!["none", "client_secret_basic", "client_secret_post"].includes(method)) {
+      return oauthError(res, 400, "invalid_client_metadata", "unsupported token_endpoint_auth_method");
+    }
+    const grantTypes = (b.grant_types ?? ["authorization_code", "refresh_token"]) as unknown;
+    if (!Array.isArray(grantTypes) || grantTypes.some((g) => g !== "authorization_code" && g !== "refresh_token")) {
+      return oauthError(res, 400, "invalid_client_metadata", "unsupported grant_types");
+    }
+    const responseTypes = (b.response_types ?? ["code"]) as unknown;
+    if (!Array.isArray(responseTypes) || responseTypes.some((t) => t !== "code")) {
+      return oauthError(res, 400, "invalid_client_metadata", "unsupported response_types");
+    }
+    if (b.scope !== undefined && parseScope(b.scope) === null) {
+      return oauthError(res, 400, "invalid_client_metadata", "unsupported scope");
+    }
+    const name = typeof b.client_name === "string" && b.client_name.trim() ? b.client_name.trim().slice(0, 100) : "Unnamed MCP client";
+    const clientId = "opmcp_c_" + randomToken(18);
+    const secret = method === "none" ? undefined : "opmcp_cs_" + randomToken(32);
+    const createdAt = now();
+    store.insertClient({
+      client_id: clientId,
+      client_secret_hash: secret ? hashToken(secret) : null,
+      client_name: name,
+      redirect_uris: JSON.stringify(redirectUris),
+      token_endpoint_auth_method: method as ClientRow["token_endpoint_auth_method"],
+      created_at: createdAt,
+    });
+    log.info("client registered", { client_id: clientId, client_name: name, auth_method: method });
+    res.set("Cache-Control", "no-store").status(201).json({
+      client_id: clientId,
+      ...(secret ? { client_secret: secret, client_secret_expires_at: 0 } : {}),
+      client_id_issued_at: createdAt,
+      client_name: name,
+      redirect_uris: redirectUris,
+      token_endpoint_auth_method: method,
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      scope: READ_SCOPE,
+    });
+  });
+
+  // ---- authorization endpoint: validate, then show explicit consent ----
+  r.get("/authorize", limiter(60), (req, res) => {
+    const q = req.query as Record<string, unknown>;
+    const str = (k: string) => (typeof q[k] === "string" ? (q[k] as string) : undefined);
+    const clientId = str("client_id");
+    const redirectUri = str("redirect_uri");
+    const client = clientId ? store.getClient(clientId) : undefined;
+    if (!client) return errorPage(res, 400, "未知的 client_id。請重新在 MCP client 中連線。");
+    const registered = JSON.parse(client.redirect_uris) as string[];
+    let target = redirectUri;
+    if (!target && registered.length === 1) target = registered[0];
+    if (!target || !redirectMatches(registered, target)) return errorPage(res, 400, "redirect_uri 與註冊資料不符。");
+
+    const state = str("state");
+    const fail = (error: string, desc: string) => redirectWithParams(res, target!, { error, error_description: desc, state, iss: u.issuer });
+
+    if (str("response_type") !== "code") return fail("unsupported_response_type", "response_type must be code");
+    const challenge = str("code_challenge");
+    if (!challenge || !/^[A-Za-z0-9\-_]{43}$/.test(challenge)) return fail("invalid_request", "code_challenge (S256) required");
+    if (str("code_challenge_method") !== "S256") return fail("invalid_request", "code_challenge_method must be S256");
+    const scope = parseScope(q.scope);
+    if (!scope) return fail("invalid_scope", `supported scopes: ${SUPPORTED_SCOPES.join(" ")}`);
+    const resource = str("resource") ?? u.resource;
+    if (normalizeResource(resource) !== normalizeResource(u.resource)) return fail("invalid_target", "unknown resource");
+    if (!upstreamConfigured(cfg)) return fail("temporarily_unavailable", "upstream OpenProject OAuth client is not configured");
+    if (state && state.length > 1000) return fail("invalid_request", "state too long");
+
+    const id = randomToken(24);
+    const csrf = randomToken(24);
+    store.insertPending({
+      id,
+      client_id: client.client_id,
+      redirect_uri: target,
+      code_challenge: challenge,
+      client_state: state ?? null,
+      scope,
+      resource: u.resource,
+      csrf_hash: hashToken(csrf),
+      stage: "consent",
+      upstream_verifier_sealed: null,
+      expires_at: now() + cfg.pendingAuthTtlSec,
+    });
+    res.append("Set-Cookie", `${CSRF_COOKIE}=${encodeURIComponent(csrf)}; Max-Age=${cfg.pendingAuthTtlSec}; ${cookieBase}`);
+    const redirectHost = (() => {
+      try {
+        const x = new URL(target!);
+        return x.protocol === "http:" || x.protocol === "https:" ? x.host : x.protocol;
+      } catch {
+        return target!;
+      }
+    })();
+    page(
+      res,
+      200,
+      "授權 MCP 存取 OpenProject",
+      `<h1>授權 MCP client 存取 OpenProject</h1>
+<p><strong>${esc(client.client_name)}</strong> 要求以你的 OpenProject 身分讀取資料。</p>
+<p class="muted">完成後將導回：<code>${esc(redirectHost)}</code><br>Client ID：<code>${esc(client.client_id)}</code></p>
+<p>授權範圍（唯讀）：</p>
+<ul><li>讀取目前登入使用者資訊</li><li>讀取你有權限的專案</li><li>讀取工作項目（work packages）與其活動紀錄</li></ul>
+<p class="muted">此 MCP 不會建立、修改或刪除任何 OpenProject 資料。同意後會導向 OpenProject 登入並確認授權。若你不認得此 client，請按「拒絕」。</p>
+<form method="post" action="${esc(cfg.authPath)}/authorize/decision">
+<input type="hidden" name="request_id" value="${esc(id)}">
+<div class="row"><button type="submit" name="decision" value="deny">拒絕</button>
+<button type="submit" name="decision" value="approve" class="primary">同意並前往 OpenProject 登入</button></div></form>`,
+    );
+  });
+
+  r.post("/authorize/decision", limiter(30), form, (req, res) => {
+    const id = typeof req.body?.request_id === "string" ? req.body.request_id : "";
+    const csrf = parseCookies(req)[CSRF_COOKIE] ?? "";
+    const p = id ? store.getPending(id) : undefined;
+    if (!p || p.stage !== "consent") return errorPage(res, 400, "授權請求不存在或已過期，請從 MCP client 重新開始。");
+    if (!csrf || !safeEqual(hashToken(csrf), p.csrf_hash)) return errorPage(res, 403, "瀏覽器驗證失敗（CSRF），請從 MCP client 重新開始。");
+    if (req.body?.decision !== "approve") {
+      store.deletePending(id);
+      log.info("consent denied", { client_id: p.client_id });
+      return redirectWithParams(res, p.redirect_uri, { error: "access_denied", error_description: "user denied", state: p.client_state, iss: u.issuer });
+    }
+    const verifier = randomToken(48);
+    if (!store.advancePending(id, sealer.seal(verifier, `pkce:${id}`))) return errorPage(res, 409, "授權請求已被處理。");
+    const up = new URL(u.upstreamAuthorize);
+    up.search = new URLSearchParams({
+      response_type: "code",
+      client_id: cfg.upstreamClientId!,
+      redirect_uri: u.callback,
+      scope: cfg.upstreamScope,
+      state: id,
+      code_challenge: sha256b64url(verifier),
+      code_challenge_method: "S256",
+    }).toString();
+    res.set("Cache-Control", "no-store").redirect(303, up.toString());
+  });
+
+  // ---- upstream callback ----
+  r.get("/callback", limiter(30), async (req, res) => {
+    const q = req.query as Record<string, unknown>;
+    const id = typeof q.state === "string" ? q.state : "";
+    const csrf = parseCookies(req)[CSRF_COOKIE] ?? "";
+    const pRaw = id ? store.getPending(id) : undefined;
+    if (!pRaw || pRaw.stage !== "upstream") return errorPage(res, 400, "授權請求不存在或已過期，請從 MCP client 重新開始。");
+    if (!csrf || !safeEqual(hashToken(csrf), pRaw.csrf_hash)) return errorPage(res, 403, "瀏覽器驗證失敗（CSRF），請從 MCP client 重新開始。");
+    const p = store.takePending(id, "upstream") as PendingAuthRow | undefined;
+    if (!p) return errorPage(res, 409, "授權請求已被處理。");
+    res.append("Set-Cookie", `${CSRF_COOKIE}=; Max-Age=0; ${cookieBase}`);
+    const back = (params: Record<string, string | null>) => redirectWithParams(res, p.redirect_uri, { ...params, state: p.client_state, iss: u.issuer });
+
+    if (typeof q.error === "string") {
+      log.info("upstream authorization not granted", { client_id: p.client_id, error: q.error });
+      return back({ error: q.error === "access_denied" ? "access_denied" : "server_error", error_description: "OpenProject authorization was not granted" });
+    }
+    const code = typeof q.code === "string" ? q.code : "";
+    if (!code) return back({ error: "server_error", error_description: "missing upstream code" });
+    try {
+      const verifier = sealer.open(p.upstream_verifier_sealed ?? "", `pkce:${id}`);
+      const tokens = await op.exchangeCode(code, verifier);
+      const user = await op.me(tokens.access_token);
+      op.saveGrant(user, tokens);
+      const mcpCode = "opmcp_ac_" + randomToken(32);
+      store.insertCode({
+        code_hash: hashToken(mcpCode),
+        client_id: p.client_id,
+        redirect_uri: p.redirect_uri,
+        code_challenge: p.code_challenge,
+        user_id: user.id,
+        scope: p.scope,
+        resource: p.resource,
+        expires_at: now() + cfg.authCodeTtlSec,
+      });
+      log.info("authorization granted", { client_id: p.client_id, user_id: user.id });
+      return back({ code: mcpCode });
+    } catch (e) {
+      const msg = e instanceof UpstreamAuthError || e instanceof UpstreamApiError ? e.message : "unexpected error";
+      log.error("upstream callback failed", { client_id: p.client_id, err: msg });
+      return back({ error: "server_error", error_description: "OpenProject token exchange failed" });
+    }
+  });
+
+  // ---- token endpoint ----
+  r.post("/token", cors, limiter(60), form, (req, res) => {
+    const { client, error } = authenticateClient(store, req);
+    if (!client) return oauthError(res, 401, error ?? "invalid_client");
+    const b = req.body as Record<string, unknown>;
+    const grant = b.grant_type;
+
+    if (grant === "authorization_code") {
+      const code = typeof b.code === "string" ? b.code : "";
+      const verifier = typeof b.code_verifier === "string" ? b.code_verifier : "";
+      const row = code ? store.useCode(hashToken(code)) : undefined;
+      if (!row || row.expires_at < now() || row.client_id !== client.client_id) return oauthError(res, 400, "invalid_grant");
+      if (row.used) {
+        log.warn("authorization code replay detected", { client_id: client.client_id });
+        return oauthError(res, 400, "invalid_grant");
+      }
+      if (typeof b.redirect_uri === "string" && b.redirect_uri !== row.redirect_uri) return oauthError(res, 400, "invalid_grant", "redirect_uri mismatch");
+      if (!verifyPkceS256(verifier, row.code_challenge)) return oauthError(res, 400, "invalid_grant", "PKCE verification failed");
+      if (typeof b.resource === "string" && normalizeResource(b.resource) !== normalizeResource(row.resource)) {
+        return oauthError(res, 400, "invalid_target");
+      }
+      res.set({ "Cache-Control": "no-store", Pragma: "no-cache" });
+      return res.json(issueTokens(store, cfg, { client_id: client.client_id, user_id: row.user_id, scope: row.scope, resource: row.resource }));
+    }
+
+    if (grant === "refresh_token") {
+      const rt = typeof b.refresh_token === "string" ? b.refresh_token : "";
+      const h = rt ? hashToken(rt) : "";
+      const row = h ? store.getToken(h) : undefined;
+      if (!row || row.kind !== "refresh" || row.client_id !== client.client_id) return oauthError(res, 400, "invalid_grant");
+      if (row.revoked) {
+        // Reuse of a rotated refresh token: revoke the whole family (RFC 9700 §4.14).
+        store.revokeFamily(row.family_id);
+        log.warn("refresh token reuse detected; family revoked", { client_id: client.client_id, user_id: row.user_id });
+        return oauthError(res, 400, "invalid_grant");
+      }
+      if (row.expires_at < now()) return oauthError(res, 400, "invalid_grant");
+      if (!store.getGrant(row.user_id)) {
+        store.revokeFamily(row.family_id);
+        return oauthError(res, 400, "invalid_grant", "upstream authorization expired; re-authorize");
+      }
+      let scope = row.scope;
+      if (typeof b.scope === "string" && b.scope) {
+        const requested = b.scope.split(" ").filter(Boolean);
+        if (!requested.every((s) => row.scope.split(" ").includes(s))) return oauthError(res, 400, "invalid_scope");
+        scope = requested.join(" ");
+      }
+      if (typeof b.resource === "string" && normalizeResource(b.resource) !== normalizeResource(row.resource)) {
+        return oauthError(res, 400, "invalid_target");
+      }
+      const out = store.tx(() => {
+        store.revokeToken(h);
+        return issueTokens(store, cfg, { client_id: client.client_id, user_id: row.user_id, scope, resource: row.resource, family_id: row.family_id });
+      });
+      res.set({ "Cache-Control": "no-store", Pragma: "no-cache" });
+      return res.json(out);
+    }
+
+    return oauthError(res, 400, "unsupported_grant_type");
+  });
+
+  // ---- revocation (RFC 7009) ----
+  r.post("/revoke", cors, limiter(60), form, (req, res) => {
+    const { client, error } = authenticateClient(store, req);
+    if (!client) return oauthError(res, 401, error ?? "invalid_client");
+    const tok = typeof req.body?.token === "string" ? req.body.token : "";
+    if (tok) {
+      const row = store.getToken(hashToken(tok));
+      if (row && row.client_id === client.client_id) {
+        if (row.kind === "refresh") store.revokeFamily(row.family_id);
+        else store.revokeToken(row.token_hash);
+      }
+    }
+    res.set("Cache-Control", "no-store").status(200).end();
+  });
+
+  return r;
+}

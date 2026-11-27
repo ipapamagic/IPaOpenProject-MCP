@@ -1,0 +1,42 @@
+# Rendered by deploy.sh into /etc/nginx/snippets/openproject-mcp.locations.conf and
+# included from the existing OpenProject server block. Only exact MCP/MCP-auth paths
+# are routed here; "/", "/login" and "/oauth/*" continue to reach OpenProject.
+
+location = ${AUTH_PATH} {
+    return 308 ${AUTH_PATH}/;
+}
+
+location ^~ ${AUTH_PATH}/ {
+    proxy_pass http://${MCP_UPSTREAM};
+    include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+}
+
+location = ${MCP_PATH} {
+    proxy_pass http://${MCP_UPSTREAM};
+    include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+}
+
+location ^~ ${MCP_PATH}/ {
+    proxy_pass http://${MCP_UPSTREAM};
+    include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+    proxy_buffering off;
+    proxy_read_timeout 300s;
+}
+
+# RFC 9728 / RFC 8414 path-insertion discovery documents (exact matches only).
+location = /.well-known/oauth-protected-resource${MCP_PATH} {
+    proxy_pass http://${MCP_UPSTREAM};
+    include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+}
+location = /.well-known/oauth-protected-resource${MCP_PATH}/ {
+    proxy_pass http://${MCP_UPSTREAM};
+    include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+}
+location = /.well-known/oauth-authorization-server${AUTH_PATH} {
+    proxy_pass http://${MCP_UPSTREAM};
+    include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+}
+location = /.well-known/openid-configuration${AUTH_PATH} {
+    proxy_pass http://${MCP_UPSTREAM};
+    include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+}
