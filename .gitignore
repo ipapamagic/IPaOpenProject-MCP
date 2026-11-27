@@ -7,3 +7,4 @@ build-test/
 !.env.example
 *.tar
 *.tar.gz
+deploy/futron/deploy.env
