@@ -142,13 +142,14 @@ export const READ_TOOLS = [
   "get_current_user", "get_project", "get_work_package", "list_available_assignees", "list_priorities", "list_project_categories",
   "list_project_members", "list_project_versions", "list_projects", "list_roles", "list_statuses", "list_time_entries", "list_types",
   "list_work_package_activities", "list_work_package_attachments", "list_work_package_relations", "list_work_package_watchers",
-  "search_principals", "search_work_packages",
-];
+  "list_notifications", "openproject_api_get", "search_principals", "search_work_packages",
+].sort();
 export const WRITE_TOOLS = [
   "add_project_member", "add_work_package_comment", "add_work_package_watcher", "assign_work_package", "change_work_package_status",
   "create_time_entry", "create_version", "create_work_package", "create_work_package_relation", "delete_work_package_relation",
   "get_work_package_allowed_values", "list_time_entry_activities", "remove_work_package_watcher", "update_project_member_roles",
   "update_time_entry", "update_version", "update_work_package", "update_work_package_comment", "upload_work_package_attachment",
+  "create_project", "update_project", "set_notification_read", "openproject_api_write",
 ];
 export const DESTRUCTIVE_TOOLS = ["delete_attachment", "delete_time_entry", "delete_version", "delete_work_package", "remove_project_member"];
 
@@ -412,6 +413,7 @@ const wpHal = (w: MockWp) => ({
 });
 export const TE_UPDATED = "2026-11-01T08:00:00Z";
 export const MEMBER_UPDATED = "2026-10-01T00:00:00Z";
+export const PROJECT_UPDATED = "2026-09-01T00:00:00Z";
 const membership = (id: number) => {
   const base = { _type: "Membership", id, createdAt: MEMBER_UPDATED, updatedAt: MEMBER_UPDATED };
   if (id === 31) return { ...base, _links: { project: { href: null }, principal: { href: "/api/v3/users/55", title: "Bob" }, roles: [{ href: "/api/v3/roles/9", title: "Global" }] } };
@@ -421,7 +423,7 @@ const membership = (id: number) => {
 
 /** GET paths served by mockWrite (everything else falls back to the read fixtures above). */
 export const WRITE_MOCK_GET =
-  /^\/(work_packages\/\d+(\/(watchers|attachments))?|statuses|priorities|types|roles|relations|principals|memberships(\/\d+)?|time_entries(\/\d+)?|versions\/\d+|projects\/(demo|secret|1|2)(\/(types|versions|categories|available_assignees))?)$/;
+  /^\/(work_packages\/\d+(\/(watchers|attachments))?|statuses|priorities|types|roles|relations|principals|memberships(\/\d+)?|time_entries(\/\d+)?|versions\/\d+|projects\/(demo|secret|1|2)(\/(types|versions|categories|available_assignees))?|notifications|news|attachments\/\d+)$/;
 
 function mockWrite(state: MockState, method: string, p: string, raw: string, url: URL): { status: number; body?: unknown; headers?: Record<string, string> } | null {
   let b: Record<string, any> = {};
@@ -432,9 +434,13 @@ function mockWrite(state: MockState, method: string, p: string, raw: string, url
   }
   let m: RegExpExecArray | null;
   // ---- projects ----
-  if (method === "GET" && (m = /^\/projects\/(demo|secret|1|2)$/.exec(p))) {
+  if ((m = /^\/projects\/(demo|secret|1|2)$/.exec(p))) {
     const pid = m[1] === "demo" || m[1] === "1" ? 1 : 2;
-    return { status: 200, body: { _type: "Project", id: pid, identifier: pid === 1 ? "demo" : "secret", name: pid === 1 ? "Demo" : "Secret", _links: {} } };
+    if (method === "GET") return { status: 200, body: { _type: "Project", id: pid, identifier: pid === 1 ? "demo" : "secret", name: pid === 1 ? "Demo" : "Secret", updatedAt: PROJECT_UPDATED, _links: {} } };
+    if (method === "PATCH") {
+      if (pid === 2) return err(403, "MissingPermission", "You are not authorized to access this resource.");
+      return { status: 200, body: { _type: "Project", id: pid, identifier: "demo", name: b.name ?? "Demo", active: b.active ?? true, updatedAt: "2026-11-27T00:00:00Z", _links: b._links ?? {} } };
+    }
   }
   if (method === "GET" && /^\/projects\/\w+\/types$/.test(p)) return coll([{ id: 1, name: "Task", isMilestone: false }]);
   if (method === "GET" && /^\/projects\/\w+\/versions$/.test(p)) return coll([{ id: 4, name: "v1", status: "open", sharing: "none", updatedAt: "2026-11-02T00:00:00Z", _links: { definingProject: { href: "/api/v3/projects/1", title: "Demo" } } }]);
@@ -548,6 +554,23 @@ function mockWrite(state: MockState, method: string, p: string, raw: string, url
     if (method === "PATCH") return { status: 200, body: { ...membership(Number(m[1])), _links: { ...membership(Number(m[1]))._links, roles: b._links.roles } } };
     if (method === "DELETE") return { status: 204 };
   }
+  if (method === "POST" && p === "/projects") {
+    if (b.name === "forbidden") return err(403, "MissingPermission", "You are not authorized to access this resource.");
+    return { status: 201, body: { _type: "Project", id: 3, identifier: b.identifier ?? "new-project", name: b.name, public: b.public ?? false, _links: b._links ?? {} } };
+  }
+  // ---- notifications ----
+  if (method === "GET" && p === "/notifications")
+    return coll([{ _type: "Notification", id: 600, reason: "mentioned", readIAN: false, _links: { project: { href: "/api/v3/projects/1", title: "Demo" }, actor: { href: "/api/v3/users/55", title: "Bob" }, resource: { href: "/api/v3/work_packages/7", title: "Fix login" } } }]);
+  if (method === "POST" && (m = /^\/notifications\/(\d+)\/(read|unread)_ian$/.exec(p))) {
+    if (m[1] === "601") return err(404, "NotFound", "The requested resource could not be found.");
+    return { status: 204 };
+  }
+  if (method === "POST" && /^\/notifications\/(read|unread)_ian$/.test(p)) return { status: 204 };
+  // ---- generic API fixtures ----
+  if (method === "GET" && p === "/news") return coll([{ _type: "News", id: 1, title: "Release", _links: {} }]);
+  if (method === "POST" && p === "/news") return { status: 201, body: { _type: "News", id: 2, title: b.title, _links: b._links ?? {} } };
+  if (method === "GET" && (m = /^\/attachments\/(\d+)$/.exec(p)))
+    return { status: 200, body: { _type: "Attachment", id: Number(m[1]), fileName: "a.txt", _links: { downloadLocation: { href: "https://s3.example/a.txt?X-Amz-Signature=SECRET&X-Amz-Credential=K" } } } };
   void url;
   return null;
 }

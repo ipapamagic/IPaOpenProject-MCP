@@ -69,6 +69,24 @@ reload → verify (baseline unchanged, health 200, metadata 200, unauthenticated
 - Existing MCP connections stay read-only; users reconnect and tick "也允許寫入" on the consent page.
 - Audit: `docker logs openproject-mcp | grep '"msg":"audit"'` (ids, field names and outcome only).
 
+## Full operations (v0.3.0)
+
+Deployment requirements for the later deploy stage (nothing here was applied to Futron by this change):
+
+- **OpenProject OAuth application: no change.** Keep scope `api_v3`, confidential, no client-credentials
+  user. `api_v3` is OpenProject's only API scope and already carries exactly the user's own permissions.
+- **`.env`: no change required.** New optional keys (defaults are the intended production setting):
+  `ENABLE_GENERIC_API_TOOLS=true` (generic `openproject_api_get` / `openproject_api_write`),
+  `ENABLE_ADMIN_API_PATHS=false` (keep off: no user/group administration through MCP).
+  `ENABLE_DESTRUCTIVE_TOOLS` stays `false` unless IPa explicitly wants deletes.
+  `OPENPROJECT_OAUTH_SCOPE`, if set, must include `api_v3` (startup fails otherwise).
+- **nginx: no change** (generic bodies are capped at 256 KiB, below the existing 8m MCP limit). OpenProject's
+  native `/mcp` stays untouched; only `/custom-mcp*` routes go to this service.
+- Existing write-scoped connections pick up the new tools on the next `tools/list`; read-only connections
+  get `list_notifications` and `openproject_api_get`.
+- Post-deploy check: `tools/list` with a write token includes `openproject_api_write`; an unauthenticated
+  `POST /mcp/` still reaches OpenProject (not this service).
+
 ## Verify
 
 ```sh

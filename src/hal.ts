@@ -214,6 +214,20 @@ export function mapTimeEntry(t: Hal) {
   };
 }
 
+export function mapNotification(n: Hal) {
+  return {
+    id: n.id,
+    reason: n.reason ?? null,
+    read: n.readIAN ?? null,
+    createdAt: n.createdAt ?? null,
+    updatedAt: n.updatedAt ?? null,
+    project: linkRef(n, "project"),
+    actor: linkRef(n, "actor"),
+    resource: linkRef(n, "resource"),
+    resourceType: typeof n._links?.resource?.href === "string" ? (n._links.resource.href.split("/").at(-2) ?? null) : null,
+  };
+}
+
 export function page(c: Hal, items: unknown[]) {
   return { total: c.total ?? null, count: c.count ?? items.length, pageSize: c.pageSize ?? null, offset: c.offset ?? null, items };
 }

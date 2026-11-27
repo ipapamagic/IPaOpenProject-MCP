@@ -1,6 +1,6 @@
 {
   "name": "ipa-openproject-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "MCP server for OpenProject Community (API v3): user-authorized reads and scoped writes, with its own OAuth 2.1 authorization server",
   "type": "module",
@@ -12,7 +12,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test --test-reporter=spec build-test/test/e2e.test.js build-test/test/consent-ui.test.js build-test/test/write.test.js"
+    "test": "tsc -p tsconfig.test.json && node --test --test-reporter=spec build-test/test/e2e.test.js build-test/test/consent-ui.test.js build-test/test/write.test.js build-test/test/full-ops.test.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

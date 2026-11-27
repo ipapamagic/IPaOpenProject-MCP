@@ -458,8 +458,12 @@ export function createOAuthRouter({ cfg, store, op, log }: OAuthDeps): Router {
 ${
   cfg.enableWriteTools
     ? `<p><label class="check"><input type="checkbox" name="allow_write" value="1"${writeRequested ? " checked" : ""}> 也允許<strong>寫入</strong>（${esc(WRITE_SCOPE)}）</label></p>
-<ul class="muted"><li>建立／修改工作項目、變更狀態與指派、留言</li><li>新增／移除關注者與關聯、上傳附件</li><li>登記／修改工時、建立／修改版本、管理專案成員角色</li></ul>
-<p class="muted">所有寫入都以你的 OpenProject 帳號執行，受你在 OpenProject 的權限限制；不包含系統管理、全域設定或使用者管理。${
+<ul class="muted"><li>建立／修改工作項目、變更狀態與指派、留言</li><li>新增／移除關注者與關聯、上傳附件</li><li>登記／修改工時、建立／修改版本、管理專案成員角色</li><li>建立／修改專案、標記通知已讀</li>${
+      cfg.enableGenericApiTools ? "<li>其他 OpenProject API v3 可執行的操作（通用工具；高影響操作需明確確認）</li>" : ""
+    }</ul>
+<p class="muted">所有寫入都以你的 OpenProject 帳號執行，受你在 OpenProject 的權限限制；${
+      cfg.enableAdminApiPaths ? "使用者／群組管理僅在你具 OpenProject 管理權限時可用，且需明確確認。" : "不包含使用者／群組等系統管理。"
+    }${
         cfg.enableDestructiveTools ? "此伺服器已啟用刪除類操作（仍需明確確認）。" : "刪除類操作未啟用。"
       }未勾選則只授予唯讀。</p>`
     : `<p class="muted">此 MCP 不會建立、修改或刪除任何 OpenProject 資料。</p>`

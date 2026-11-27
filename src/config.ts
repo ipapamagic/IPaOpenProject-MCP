@@ -42,6 +42,10 @@ export interface Config {
   enableWriteTools: boolean;
   /** Register irreversible delete/remove tools (still require openproject:write + explicit confirm). */
   enableDestructiveTools: boolean;
+  /** Register the generic API v3 tools (openproject_api_get for read, openproject_api_write for write scope). */
+  enableGenericApiTools: boolean;
+  /** Allow openproject_api_write on user/group/placeholder-user administration paths (still needs confirm + OpenProject admin rights). */
+  enableAdminApiPaths: boolean;
   /** Maximum decoded size of one uploaded attachment, in bytes. */
   maxAttachmentBytes: number;
   /** Per-user mutation budget per minute (in-memory, per process). */
@@ -148,6 +152,11 @@ export function loadConfig(env: Env = process.env): Config {
   // The container has a small memory budget and the payload is held in memory (base64 + decoded).
   if (maxAttachmentBytes > 25 * 1024 * 1024) throw new ConfigError("MAX_ATTACHMENT_BYTES must be <= 26214400 (25 MiB)");
 
+  // OpenProject's `api_v3` OAuth scope grants the user's full API v3 rights (reads and writes, always
+  // bounded by that user's own OpenProject permissions). Without it no tool can work.
+  const upstreamScope = (env.OPENPROJECT_OAUTH_SCOPE || "api_v3").trim();
+  if (!upstreamScope.split(/\s+/).includes("api_v3")) throw new ConfigError("OPENPROJECT_OAUTH_SCOPE must include api_v3");
+
   const logLevel = (env.LOG_LEVEL ?? "info") as Config["logLevel"];
   if (!["debug", "info", "warn", "error"].includes(logLevel)) throw new ConfigError("LOG_LEVEL invalid");
 
@@ -164,7 +173,7 @@ export function loadConfig(env: Env = process.env): Config {
     openprojectApiHostHeader: env.OPENPROJECT_API_HOST_HEADER || undefined,
     upstreamClientId: readSecret(env, "OPENPROJECT_OAUTH_CLIENT_ID"),
     upstreamClientSecret: readSecret(env, "OPENPROJECT_OAUTH_CLIENT_SECRET"),
-    upstreamScope: env.OPENPROJECT_OAUTH_SCOPE || "api_v3",
+    upstreamScope,
     encryptionKey,
     databasePath: env.DATABASE_PATH || "/data/mcp.sqlite",
     accessTokenTtlSec: intEnv(env, "ACCESS_TOKEN_TTL_SECONDS", 3600, 60),
@@ -176,6 +185,8 @@ export function loadConfig(env: Env = process.env): Config {
     trustProxy,
     enableWriteTools: boolEnv(env, "ENABLE_WRITE_TOOLS", true),
     enableDestructiveTools: boolEnv(env, "ENABLE_DESTRUCTIVE_TOOLS", false),
+    enableGenericApiTools: boolEnv(env, "ENABLE_GENERIC_API_TOOLS", true),
+    enableAdminApiPaths: boolEnv(env, "ENABLE_ADMIN_API_PATHS", false),
     maxAttachmentBytes,
     writeRateLimitPerMinute: intEnv(env, "WRITE_RATE_LIMIT_PER_MINUTE", 60, 1),
     logLevel,

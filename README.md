@@ -49,8 +49,12 @@ MCP client ──Bearer opmcp_at_…──▶ nginx ─/custom-mcp/────�
   A refresh can narrow but never widen a grant. `ENABLE_WRITE_TOOLS=false` removes the write scope from
   metadata, rejects it at `/authorize`, ignores a forged consent checkbox, and hides write tools even for
   previously issued write tokens.
-- **Out of scope by design** (no tools): users, groups, global roles, system settings, OAuth apps, project
-  creation/archival/deletion, `system`-wide version sharing, global (non-project) memberships.
+- **Full API v3 coverage** comes from dedicated tools for the common workflows plus two generic tools
+  (`openproject_api_get`, `openproject_api_write`) for every other API v3 endpoint — still with the user's
+  own token and under the path policy below.
+- **Never offered:** deleting whole projects, users or groups; user/group/OAuth/backup administration unless
+  `ENABLE_ADMIN_API_PATHS=true` (and then only with an exact confirm phrase and the user's own admin rights);
+  binary file downloads; multipart uploads other than `upload_work_package_attachment`.
 
 ## Tools
 
@@ -72,6 +76,8 @@ MCP client ──Bearer opmcp_at_…──▶ nginx ─/custom-mcp/────�
 | `search_principals` | `GET /principals` (name, project member filter) |
 | `list_project_members`, `list_roles` | `GET /memberships?filters=[project]`, `GET /roles` |
 | `list_time_entries` | `GET /time_entries` (project, work package, user, date range) |
+| `list_notifications` | `GET /notifications` (unread only by default, optional project) |
+| `openproject_api_get` | `GET /api/v3/<any path>` with optional query (filters, sortBy, select, pageSize…) — raw HAL, size-capped, signed URLs stripped, no binary content |
 
 ### Write (`openproject:write`; strict schemas, unknown keys rejected)
 
@@ -90,6 +96,27 @@ MCP client ──Bearer opmcp_at_…──▶ nginx ─/custom-mcp/────�
 | `create_time_entry` / `update_time_entry` | `POST /time_entries` / `PATCH /time_entries/{id}` | update: **`expectedUpdatedAt` precondition** |
 | `create_version` / `update_version` | `POST /versions` / `PATCH /versions/{id}` | update: `expectedUpdatedAt`; sharing ≠ `system` |
 | `add_project_member` / `update_project_member_roles` | `POST /memberships` / `PATCH /memberships/{id}` | project memberships only; update: `expectedUpdatedAt` |
+| `create_project` / `update_project` | `POST /projects` / `PATCH /projects/{id}` | update: `expectedUpdatedAt`; archive/delete not offered here |
+| `set_notification_read` | `POST /notifications/{id}/read_ian` / `unread_ian` | own notifications, reversible |
+| `openproject_api_write` | `POST` / `PATCH` (and `DELETE` when deletes are enabled) on any API v3 path | generic escape hatch; see policy below |
+
+### Generic API v3 tools (`ENABLE_GENERIC_API_TOOLS`, default on)
+
+- Paths are confined to `/api/v3`: 1–8 segments of `[A-Za-z0-9_.-]`, no `.`/`..`, no query string, fragment,
+  host, scheme, backslash or percent-encoding (query parameters go in `query`). Unknown arguments are rejected.
+- `openproject_api_get` issues `GET` only and is available to read-only tokens. `…/content` / `…/download`
+  (binary) are refused. Responses over 200 000 chars are truncated with a note.
+- `openproject_api_write` requires `openproject:write`. Mutations accept no query parameters except `notify`
+  (so filter-driven bulk endpoints cannot be steered), bodies ≤ 256 KiB, work package `PATCH` must carry
+  `lockVersion`.
+- **Confirm phrase** `confirm = "<METHOD> /api/v3<path>"` (exact) is required for high-impact targets:
+  creating/updating/archiving projects (`/projects`, `/projects/{id}`, also `workspaces`/`programs`/`portfolios`),
+  `/memberships…`, bulk notification marking (`/notifications/read_ian`), admin paths, and every `DELETE`.
+- `DELETE` only exists when `ENABLE_DESTRUCTIVE_TOOLS=true`, only on a single resource (last segment numeric),
+  never on whole projects/users/groups, never on memberships (use `remove_project_member`).
+- Admin collections (`users`, `groups`, `placeholder_users`, `backups`, `oauth_applications`,
+  `oauth_client_credentials`) are refused unless `ENABLE_ADMIN_API_PATHS=true` (default **off**).
+- Audited like every mutation: `target = {method, path}`, `fields` = body keys / `_links.*` names only.
 
 ### Irreversible (only with `ENABLE_DESTRUCTIVE_TOOLS=true`, default **off**)
 
@@ -140,6 +167,7 @@ Without `OPENPROJECT_OAUTH_CLIENT_ID/SECRET` the service runs (health OK, readin
 `temporarily_unavailable`).
 
 Write-related settings: `ENABLE_WRITE_TOOLS` (default `true`), `ENABLE_DESTRUCTIVE_TOOLS` (default `false`),
+`ENABLE_GENERIC_API_TOOLS` (default `true`), `ENABLE_ADMIN_API_PATHS` (default `false`),
 `MAX_ATTACHMENT_BYTES` (default 5242880, ≤ 25 MiB; the MCP JSON body limit follows it), and
 `WRITE_RATE_LIMIT_PER_MINUTE` (default 60).
 
@@ -149,7 +177,8 @@ Write-related settings: `ENABLE_WRITE_TOOLS` (default `true`), `ENABLE_DESTRUCTI
 
 - Name: `MCP` (any)
 - Redirect URI: `<PUBLIC_BASE_URL><AUTH_PATH>/callback` (e.g. `https://openproject.example.com/custom-mcp-auth/callback`)
-- Scopes: `api_v3` (sufficient for writes too — no change needed when enabling write tools)
+- Scopes: `api_v3` (sufficient for every read and write — no change needed when enabling write tools;
+  `OPENPROJECT_OAUTH_SCOPE` must include `api_v3`, the service refuses to start otherwise)
 - Confidential: **yes**; client credentials user: none (never configure one: this service must act only as users)
 
 Put the resulting Client ID / Secret into the server `.env` and restart the container.

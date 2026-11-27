@@ -11,6 +11,7 @@ import {
   mapAttachment,
   mapCategory,
   mapMembership,
+  mapNotification,
   mapNamed,
   mapPrincipal,
   mapPriority,
@@ -26,6 +27,7 @@ import {
   pageArgs,
   projectRef,
 } from "./hal.js";
+import { registerGenericReadTool } from "./api-tools.js";
 import type { Logger } from "./log.js";
 import { hasScope, WRITE_SCOPE } from "./oauth.js";
 import type { OpenProjectClient } from "./openproject.js";
@@ -33,7 +35,7 @@ import { registerWriteTools, resolveProjectId, type WriteGuard } from "./write-t
 
 export { mapActivity, mapProject, mapUser, mapWorkPackage } from "./hal.js";
 
-export const SERVER_INFO = { name: "openproject-mcp", version: "0.2.0" };
+export const SERVER_INFO = { name: "openproject-mcp", version: "0.3.0" };
 
 /** Read tools only ever issue GET requests upstream. */
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
@@ -65,6 +67,7 @@ export function buildMcpServer(op: OpenProjectClient, ctx: McpContext, log: Logg
         "Discover with list_projects / search_work_packages, and ids with list_statuses, list_types, list_priorities, " +
         "list_project_versions, list_project_categories, list_available_assignees, get_work_package_allowed_values. " +
         "Every work package change needs the current lockVersion from get_work_package; on a conflict error re-read and retry. " +
+        "For anything without a dedicated tool use openproject_api_get / openproject_api_write (API v3 paths). " +
         "Only call mutation tools when the user asked for that change."
       : "Read-only access to OpenProject (API v3) as the authorized user. Use list_projects to discover projects and search_work_packages to find work packages. No tool can modify data (re-authorize with the openproject:write scope to enable changes).",
   });
@@ -291,6 +294,22 @@ export function buildMcpServer(op: OpenProjectClient, ctx: McpContext, log: Logg
       return page(c, elements(c).map(mapTimeEntry));
     },
   );
+
+  reg(
+    "list_notifications",
+    "List my notifications",
+    "List your OpenProject in-app notifications (mentions, assignments, watched changes), newest first.",
+    { unreadOnly: z.boolean().default(true), project: projectRef.optional(), ...pageArgs },
+    async ({ unreadOnly, project, page: pg, pageSize }) => {
+      const filters: Hal[] = [];
+      if (unreadOnly) filters.push({ readIAN: { operator: "=", values: ["f"] } });
+      if (project) filters.push({ project: { operator: "=", values: [String(await resolveProjectId(op, userId, project))] } });
+      const c = await get("/notifications", listQuery(filters, pg, pageSize, [["id", "desc"]]));
+      return page(c, elements(c).map(mapNotification));
+    },
+  );
+
+  if (opts.cfg.enableGenericApiTools) registerGenericReadTool(server, { op, userId, run });
 
   if (canWrite) registerWriteTools(server, { op, ctx, log, cfg: opts.cfg, guard: opts.writeGuard, run });
 

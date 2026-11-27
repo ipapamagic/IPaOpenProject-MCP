@@ -10,6 +10,7 @@ import {
   mapActivity,
   mapAttachment,
   mapMembership,
+  mapProject,
   mapRelation,
   mapTimeEntry,
   mapVersion,
@@ -18,6 +19,7 @@ import {
   type Runner,
   ToolInputError,
 } from "./hal.js";
+import { registerGenericWriteTool } from "./api-tools.js";
 import type { Logger } from "./log.js";
 import { type ApiRequest, type OpenProjectClient, UpstreamApiError, UpstreamAuthError, UpstreamConflictError } from "./openproject.js";
 
@@ -28,7 +30,8 @@ import { type ApiRequest, type OpenProjectClient, UpstreamApiError, UpstreamAuth
  * - One tool per action, strict input schemas (unknown keys rejected), bounded sizes.
  * - Work package changes require the caller's lockVersion (OpenProject optimistic locking -> 409).
  *   Resources without lockVersion require `expectedUpdatedAt` and are re-read before changing.
- * - No system/global administration (users, groups, global roles, settings, projects lifecycle).
+ * - No dedicated system/global administration tools (users, groups, global roles, settings, project archive/delete).
+ *   The generic openproject_api_write tool (api-tools.ts) covers the rest of API v3 under its own path policy.
  * - Irreversible deletes are registered only when ENABLE_DESTRUCTIVE_TOOLS is on and need `confirm`.
  * - Every mutation emits one audit log line with ids, field *names* and outcome; never values or content.
  */
@@ -125,16 +128,11 @@ const ANN = {
 
 const api = (coll: string, v: number | string) => `/api/v3/${coll}/${v}`;
 
-export function registerWriteTools(server: McpServer, d: WriteDeps): void {
-  const { op, ctx, log, cfg, guard, run } = d;
+/** Audited, rate-limited mutation. `target` holds ids only; `fields` holds attribute names only. */
+export function makeMutate(d: WriteDeps) {
+  const { ctx, log, cfg, guard, run } = d;
   const uid = ctx.userId;
-  const call = (req: ApiRequest) => op.request(uid, req) as Promise<Hal>;
-  const get = (path: string) => op.get(uid, path) as Promise<Hal>;
-  const userHref = (u: "me" | number) => api("users", u === "me" ? uid : u);
-  const notifyQ = (n: boolean) => ({ notify: n ? "true" : "false" });
-
-  /** Audited, rate-limited mutation. `target` holds ids only; `fields` holds attribute names only. */
-  const mutate = (
+  return (
     tool: string,
     target: Record<string, unknown>,
     fields: string[],
@@ -164,6 +162,17 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
         throw e;
       }
     });
+}
+
+export function registerWriteTools(server: McpServer, d: WriteDeps): void {
+  const { op, ctx, log, cfg, guard, run } = d;
+  const uid = ctx.userId;
+  const call = (req: ApiRequest) => op.request(uid, req) as Promise<Hal>;
+  const get = (path: string) => op.get(uid, path) as Promise<Hal>;
+  const userHref = (u: "me" | number) => api("users", u === "me" ? uid : u);
+  const notifyQ = (n: boolean) => ({ notify: n ? "true" : "false" });
+
+  const mutate = makeMutate(d);
 
   const tool = (
     name: string,
@@ -686,6 +695,88 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
         );
       }),
   );
+
+  // ======================= projects =======================
+
+  const projectStatus = z.enum(["on_track", "at_risk", "off_track", "not_started", "finished", "discontinued"]);
+  const projectFieldShape = {
+    description: text(MAX_DESCRIPTION).optional().describe("Markdown"),
+    public: z.boolean().optional().describe("Visible to every logged-in user"),
+    parent: projectRef.nullable().optional().describe("Parent project id/identifier, or null for a top-level project"),
+    status: projectStatus.nullable().optional().describe("Project status code, or null to clear"),
+    statusExplanation: text(MAX_DESCRIPTION).optional(),
+  };
+  const projectPayload = async (a: Record<string, any>) => {
+    const body: Hal = {};
+    const links: Hal = {};
+    if (a.name !== undefined) body.name = a.name;
+    if (a.identifier !== undefined) body.identifier = a.identifier;
+    if (a.description !== undefined) body.description = { raw: a.description };
+    if (a.public !== undefined) body.public = a.public;
+    if (a.statusExplanation !== undefined) body.statusExplanation = { raw: a.statusExplanation };
+    if (a.status !== undefined) links.status = { href: a.status === null ? null : api("project_statuses", a.status) };
+    if (a.parent !== undefined) links.parent = { href: a.parent === null ? null : api("projects", await resolveProjectId(op, uid, a.parent)) };
+    if (Object.keys(links).length) body._links = links;
+    return body;
+  };
+  const projectFields = (a: Record<string, any>) =>
+    ["name", "identifier", "description", "public", "parent", "status", "statusExplanation"].filter((k) => a[k] !== undefined);
+
+  tool(
+    "create_project",
+    "Create project",
+    "Create a project (optionally as a subproject). Needs OpenProject's 'create project' (or 'add subproject' on the parent) permission. Archiving and deleting projects are not offered here.",
+    {
+      name: nonBlank(255),
+      identifier: z
+        .string()
+        .regex(/^[a-z][a-z0-9_-]{0,99}$/, "lowercase letters, digits, - and _, starting with a letter")
+        .optional()
+        .describe("URL identifier; OpenProject derives one from the name when omitted"),
+      ...projectFieldShape,
+    },
+    ANN.create,
+    (a) =>
+      mutate("create_project", { parent: a.parent ?? null }, projectFields(a), async () =>
+        mapProject(await call({ method: "POST", path: "/projects", json: await projectPayload(a) })),
+      ),
+  );
+
+  tool(
+    "update_project",
+    "Update project",
+    "Change name, description, visibility, parent or status of a project. Requires the updatedAt you last read from get_project (precondition). Needs 'edit project' permission.",
+    { project: projectRef, expectedUpdatedAt, name: nonBlank(255).optional(), ...projectFieldShape },
+    ANN.update,
+    (a) => {
+      const fields = projectFields(a);
+      if (!fields.length) return nothing("update_project");
+      return mutate("update_project", { project: a.project }, fields, async () => {
+        const pid = await resolveProjectId(op, uid, a.project);
+        await assertUnchanged(`/projects/${pid}`, a.expectedUpdatedAt, `project ${a.project}`);
+        return mapProject(await call({ method: "PATCH", path: `/projects/${pid}`, json: await projectPayload(a) }));
+      });
+    },
+  );
+
+  // ======================= notifications =======================
+
+  tool(
+    "set_notification_read",
+    "Mark notification read/unread",
+    "Mark one of your own in-app notifications as read (read=true) or unread (read=false). Reversible.",
+    { notificationId: id("Notification"), read: z.boolean().default(true) },
+    { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    (a) =>
+      mutate("set_notification_read", { notification: a.notificationId }, ["readIAN"], async () => {
+        await call({ method: "POST", path: `/notifications/${a.notificationId}/${a.read ? "read_ian" : "unread_ian"}` });
+        return { notificationId: a.notificationId, read: a.read };
+      }),
+  );
+
+  // ======================= generic API v3 (escape hatch) =======================
+
+  if (cfg.enableGenericApiTools) registerGenericWriteTool(server, d, mutate);
 
   // ======================= irreversible (opt-in) =======================
 
