@@ -181,6 +181,48 @@ function redirectWithParams(res: Response, target: string, params: Record<string
   res.redirect(303, u.toString());
 }
 
+export function clientRedirectUrl(target: string, params: Record<string, string | null | undefined>): string {
+  const u = new URL(target);
+  for (const [k, v] of Object.entries(params)) if (v != null) u.searchParams.set(k, v);
+  return u.toString();
+}
+
+/**
+ * Returns the authorization response to the client via an interstitial page instead of a 3xx.
+ *
+ * Why: the callback is reached through a redirect chain that starts with a *form submission*
+ * (OpenProject's own consent/login form, or our consent form). Browsers enforce the
+ * submitting page's CSP `form-action` on every redirect in that chain, and OpenProject sends
+ * `form-action 'self'`, so a 303 from the callback to a foreign redirect_uri (e.g.
+ * https://chatgpt.com/connector_platform_oauth_redirect) is silently blocked: the client never
+ * receives the code and a retry hits an already-consumed state. Ending the chain with a 200 page
+ * and starting a fresh navigation (meta refresh + explicit link) is not subject to form-action.
+ * The response parameters (code/state/iss or error) and all validation are unchanged; the page is
+ * no-store and no-referrer, and only goes to the redirect_uri already validated for this client.
+ */
+function returnToClient(res: Response, target: string, params: Record<string, string | null | undefined>) {
+  const url = clientRedirectUrl(target, params);
+  let host = target;
+  try {
+    const t = new URL(target);
+    host = t.protocol === "http:" || t.protocol === "https:" ? t.host : t.protocol;
+  } catch {
+    /* keep raw */
+  }
+  const ok = !params.error;
+  htmlHeaders(res);
+  res.status(200).send(`<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="refresh" content="0;url=${esc(url)}">
+<title>${ok ? "授權完成" : "授權未完成"}</title>
+<style>${PAGE_CSS}a.button{display:block;text-align:center;text-decoration:none;padding:.7rem;border-radius:8px;font-weight:600;color:${C.primary.fg};-webkit-text-fill-color:${C.primary.fg};background:${C.primary.bg};border:1px solid ${C.primary.border}}a.button:focus-visible{outline:3px solid ${C.focusRing};outline-offset:2px}</style></head>
+<body><div class="card"><h1>${ok ? "授權完成" : "授權未完成"}</h1>
+<p>正在返回 <code>${esc(host)}</code>…</p>
+<p class="muted">若頁面沒有自動跳轉，請按下方按鈕。</p>
+<div class="row"><a class="button" id="continue" href="${esc(url)}">返回應用程式</a></div></div></body></html>`);
+}
+
 function oauthError(res: Response, status: number, error: string, description?: string) {
   res.set({ "Cache-Control": "no-store", Pragma: "no-cache" });
   if (status === 401) res.set("WWW-Authenticate", 'Basic realm="mcp-auth"');
@@ -410,7 +452,7 @@ export function createOAuthRouter({ cfg, store, op, log }: OAuthDeps): Router {
     if (req.body?.decision !== "approve") {
       store.deletePending(id);
       log.info("consent denied", { client_id: p.client_id });
-      return redirectWithParams(res, p.redirect_uri, { error: "access_denied", error_description: "user denied", state: p.client_state, iss: u.issuer });
+      return returnToClient(res, p.redirect_uri, { error: "access_denied", error_description: "user denied", state: p.client_state, iss: u.issuer });
     }
     const verifier = randomToken(48);
     if (!store.advancePending(id, sealer.seal(verifier, `pkce:${id}`))) return errorPage(res, 409, "授權請求已被處理。");
@@ -438,7 +480,7 @@ export function createOAuthRouter({ cfg, store, op, log }: OAuthDeps): Router {
     const p = store.takePending(id, "upstream") as PendingAuthRow | undefined;
     if (!p) return errorPage(res, 409, "授權請求已被處理。");
     res.append("Set-Cookie", `${CSRF_COOKIE}=; Max-Age=0; ${cookieBase}`);
-    const back = (params: Record<string, string | null>) => redirectWithParams(res, p.redirect_uri, { ...params, state: p.client_state, iss: u.issuer });
+    const back = (params: Record<string, string | null>) => returnToClient(res, p.redirect_uri, { ...params, state: p.client_state, iss: u.issuer });
 
     if (typeof q.error === "string") {
       log.info("upstream authorization not granted", { client_id: p.client_id, error: q.error });

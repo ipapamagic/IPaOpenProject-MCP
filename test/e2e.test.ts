@@ -184,7 +184,7 @@ class Harness {
   }
 
   async register(body: Record<string, unknown> = {}) {
-    const res = await this.req("/mcp-auth/register", {
+    const res = await this.req(`${this.cfg.authPath}/register`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ client_name: "Test Client", redirect_uris: ["http://127.0.0.1:33418/callback"], ...body }),
@@ -192,8 +192,33 @@ class Harness {
     return { res, json: (await res.json()) as Record<string, any> };
   }
 
+  /**
+   * The authorization response must reach the client via a 200 interstitial (never a 3xx): the
+   * callback is entered through a form-submission redirect chain, and OpenProject's CSP
+   * `form-action 'self'` would block a cross-origin 3xx at the end of that chain.
+   */
+  async returnUrl(res: Response): Promise<string> {
+    assert.equal(res.status, 200, "authorization response must not be a redirect");
+    assert.equal(res.headers.get("location"), null);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+    const html = await res.text();
+    const refresh = /<meta http-equiv="refresh" content="0;url=([^"]+)">/.exec(html)?.[1];
+    const link = /<a class="button" id="continue" href="([^"]+)">/.exec(html)?.[1];
+    assert.ok(refresh && link, "interstitial must carry meta refresh and a continue link");
+    const unesc = (x: string) => x.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+    assert.equal(unesc(refresh), unesc(link));
+    return unesc(refresh);
+  }
+
   /** Runs the complete browser flow; returns the client redirect URL. */
-  async authorize(clientId: string, opts: { verifier?: string; decision?: string; dropCookie?: boolean; redirect?: string } = {}) {
+  async authorize(
+    clientId: string,
+    opts: {
+      verifier?: string; decision?: string; dropCookie?: boolean; redirect?: string; state?: string; resource?: string;
+      upstreamError?: string; extraQuery?: Record<string, string>; prefetchCallback?: boolean;
+    } = {},
+  ) {
     const verifier = opts.verifier ?? b64url(randomBytes(32));
     const challenge = createHash("sha256").update(verifier).digest("base64url");
     const q = new URLSearchParams({
@@ -202,14 +227,15 @@ class Harness {
       redirect_uri: opts.redirect ?? "http://127.0.0.1:51234/callback",
       code_challenge: challenge,
       code_challenge_method: "S256",
-      state: "client-state-1",
+      state: opts.state ?? "client-state-1",
       scope: "openproject:read",
-      resource: `${PUBLIC}/mcp/`,
+      resource: opts.resource ?? `${PUBLIC}${this.cfg.mcpPath}/`,
+      ...opts.extraQuery,
     });
-    const page = await this.req(`/mcp-auth/authorize?${q}`);
+    const page = await this.req(`${this.cfg.authPath}/authorize?${q}`);
     assert.equal(page.status, 200, await page.clone().text());
     const html = await page.text();
-    assert.match(html, /Test Client/);
+    assert.match(html, /<strong>(Test Client|ChatGPT)<\/strong>/);
     assert.equal(page.headers.get("x-frame-options"), "DENY");
     assert.match(html, /<meta name="color-scheme" content="light">/);
     assert.match(html, /button\.primary\{color:#ffffff;/);
@@ -217,33 +243,42 @@ class Harness {
     const cookie = page.headers.get("set-cookie")!.split(";")[0]!;
     const requestId = /name="request_id" value="([^"]+)"/.exec(html)![1]!;
 
-    const dec = await this.req("/mcp-auth/authorize/decision", {
+    const dec = await this.req(`${this.cfg.authPath}/authorize/decision`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded", ...(opts.dropCookie ? {} : { cookie }) },
       body: new URLSearchParams({ request_id: requestId, decision: opts.decision ?? "approve" }).toString(),
     });
-    if (dec.status !== 303) return { status: dec.status, location: null as string | null, verifier };
+    if (dec.status === 200) return { status: 200, location: await this.returnUrl(dec), verifier, cookie, callbackPath: null as string | null };
+    if (dec.status !== 303) return { status: dec.status, location: null as string | null, verifier, cookie, callbackPath: null as string | null };
     const loc = new URL(dec.headers.get("location")!);
-    if (loc.origin !== PUBLIC) return { status: 303, location: loc.toString(), verifier };
+    assert.equal(loc.origin, PUBLIC, "approve must only redirect to the same-origin OpenProject authorize endpoint");
 
     // At OpenProject: verify PKCE request and simulate login + consent by minting an upstream code.
     assert.equal(loc.pathname, "/oauth/authorize");
     assert.equal(loc.searchParams.get("client_id"), CLIENT_ID);
     assert.equal(loc.searchParams.get("code_challenge_method"), "S256");
     assert.equal(loc.searchParams.get("scope"), "api_v3");
-    assert.equal(loc.searchParams.get("redirect_uri"), `${PUBLIC}/mcp-auth/callback`);
+    assert.equal(loc.searchParams.get("redirect_uri"), `${PUBLIC}${this.cfg.authPath}/callback`);
     const upCode = "up_code_" + randomBytes(6).toString("hex");
     this.state.codes.set(upCode, { verifier_challenge: loc.searchParams.get("code_challenge")!, redirect_uri: loc.searchParams.get("redirect_uri")! });
 
-    const cb = await this.req(`/mcp-auth/callback?${new URLSearchParams({ code: upCode, state: loc.searchParams.get("state")! })}`, {
-      headers: { cookie },
-    });
-    assert.equal(cb.status, 303);
-    return { status: 303, location: cb.headers.get("location"), verifier };
+    const cbParams: Record<string, string> = opts.upstreamError
+      ? { error: opts.upstreamError, state: loc.searchParams.get("state")! }
+      : { code: upCode, state: loc.searchParams.get("state")! };
+    const callbackPath = `${this.cfg.authPath}/callback?${new URLSearchParams(cbParams)}`;
+    if (opts.prefetchCallback) {
+      // Link-preview / prefetch bots fetch the callback URL without the browser's cookie.
+      // They must neither consume the pending authorization nor receive a code.
+      const bot = await this.req(callbackPath, { headers: { "user-agent": "TelegramBot (like TwitterBot)" } });
+      assert.equal(bot.status, 403);
+      assert.doesNotMatch(await bot.text(), /opmcp_ac_/);
+    }
+    const cb = await this.req(callbackPath, { headers: { cookie } });
+    return { status: 200, location: await this.returnUrl(cb), verifier, cookie, callbackPath };
   }
 
   async token(params: Record<string, string>) {
-    const res = await this.req("/mcp-auth/token", {
+    const res = await this.req(`${this.cfg.authPath}/token`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams(params).toString(),
@@ -261,12 +296,12 @@ class Harness {
       code_verifier: flow.verifier,
       client_id: client.client_id,
       redirect_uri: "http://127.0.0.1:51234/callback",
-      resource: `${PUBLIC}/mcp/`,
+      resource: `${PUBLIC}${this.cfg.mcpPath}/`,
     });
     return { client, tokens: json };
   }
 
-  async rpc(token: string | null, method: string, params: unknown = {}, path = "/mcp/") {
+  async rpc(token: string | null, method: string, params: unknown = {}, path = `${this.cfg.mcpPath}/`) {
     const res = await this.req(path, {
       method: "POST",
       headers: {
@@ -545,5 +580,115 @@ describe("configured service", () => {
     assert.equal((await h.req("/")).status, 404);
     assert.equal((await h.req("/login")).status, 404);
     assert.equal((await h.req("/oauth/authorize")).status, 404);
+  });
+});
+
+describe("ChatGPT connector flow (production paths, cross-origin redirect_uri)", () => {
+  const h = new Harness();
+  const CHATGPT_REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect";
+  before(() => h.start({ MCP_PATH: "/custom-mcp", AUTH_PATH: "/custom-mcp-auth" }));
+  after(() => h.stop());
+
+  const chatgptAuthorize = (clientId: string, extra: Parameters<Harness["authorize"]>[1] = {}) =>
+    h.authorize(clientId, {
+      redirect: CHATGPT_REDIRECT,
+      state: "oauth_s_6b091a7f89d48191a5e2a32b48c4c744",
+      resource: `${PUBLIC}/custom-mcp/`,
+      extraQuery: { ui_locales: "zh-TW" },
+      ...extra,
+    });
+
+  it("completes register -> consent -> OpenProject login -> callback -> chatgpt.com -> token -> tools", async () => {
+    const { res: reg, json: client } = await h.register({ client_name: "ChatGPT", redirect_uris: [CHATGPT_REDIRECT] });
+    assert.equal(reg.status, 201);
+
+    const flow = await chatgptAuthorize(client.client_id, { prefetchCallback: true });
+    const back = new URL(flow.location!);
+    assert.equal(back.origin + back.pathname, CHATGPT_REDIRECT);
+    assert.equal(back.searchParams.get("state"), "oauth_s_6b091a7f89d48191a5e2a32b48c4c744");
+    assert.equal(back.searchParams.get("iss"), `${PUBLIC}/custom-mcp-auth`);
+    const code = back.searchParams.get("code");
+    assert.match(code ?? "", /^opmcp_ac_/);
+
+    // Callback state is single use: a back-button retry / duplicate hit must not mint a second code.
+    const again = await h.req(flow.callbackPath!, { headers: { cookie: flow.cookie } });
+    assert.equal(again.status, 400);
+    assert.doesNotMatch(await again.text(), /opmcp_ac_/);
+
+    // PKCE is still enforced at the token endpoint.
+    const wrong = await h.token({
+      grant_type: "authorization_code", code: code!, code_verifier: b64url(randomBytes(32)),
+      client_id: client.client_id, redirect_uri: CHATGPT_REDIRECT, resource: `${PUBLIC}/custom-mcp/`,
+    });
+    assert.equal(wrong.json.error, "invalid_grant");
+
+    const flow2 = await chatgptAuthorize(client.client_id);
+    const code2 = new URL(flow2.location!).searchParams.get("code")!;
+    const tok = await h.token({
+      grant_type: "authorization_code", code: code2, code_verifier: flow2.verifier,
+      client_id: client.client_id, redirect_uri: CHATGPT_REDIRECT, resource: `${PUBLIC}/custom-mcp/`,
+    });
+    assert.equal(tok.res.status, 200, JSON.stringify(tok.json));
+    assert.match(tok.json.access_token, /^opmcp_at_/);
+
+    const list = await h.rpc(tok.json.access_token, "tools/list");
+    assert.equal(list.res.status, 200);
+    assert.ok((list.json!.result.tools as any[]).some((t) => t.name === "search_work_packages"));
+  });
+
+  it("supports a confidential (client_secret_post) ChatGPT registration", async () => {
+    const { json: client } = await h.register({
+      client_name: "ChatGPT", redirect_uris: [CHATGPT_REDIRECT], token_endpoint_auth_method: "client_secret_post",
+    });
+    const flow = await chatgptAuthorize(client.client_id);
+    const code = new URL(flow.location!).searchParams.get("code")!;
+    const noSecret = await h.token({ grant_type: "authorization_code", code, code_verifier: flow.verifier, client_id: client.client_id });
+    assert.equal(noSecret.json.error, "invalid_client");
+    const flow2 = await chatgptAuthorize(client.client_id);
+    const tok = await h.token({
+      grant_type: "authorization_code", code: new URL(flow2.location!).searchParams.get("code")!, code_verifier: flow2.verifier,
+      client_id: client.client_id, client_secret: client.client_secret, redirect_uri: CHATGPT_REDIRECT,
+    });
+    assert.equal(tok.res.status, 200, JSON.stringify(tok.json));
+  });
+
+  it("returns denial and upstream errors to chatgpt.com without a cross-origin 3xx", async () => {
+    const { json: client } = await h.register({ client_name: "ChatGPT", redirect_uris: [CHATGPT_REDIRECT] });
+    const deny = new URL((await chatgptAuthorize(client.client_id, { decision: "deny" })).location!);
+    assert.equal(deny.origin + deny.pathname, CHATGPT_REDIRECT);
+    assert.equal(deny.searchParams.get("error"), "access_denied");
+    assert.equal(deny.searchParams.get("code"), null);
+    const upErr = new URL((await chatgptAuthorize(client.client_id, { upstreamError: "access_denied" })).location!);
+    assert.equal(upErr.searchParams.get("error"), "access_denied");
+    assert.equal(upErr.searchParams.get("state"), "oauth_s_6b091a7f89d48191a5e2a32b48c4c744");
+  });
+
+  it("still rejects a redirect_uri that differs from the registered ChatGPT URI", async () => {
+    const { json: client } = await h.register({ client_name: "ChatGPT", redirect_uris: [CHATGPT_REDIRECT] });
+    for (const bad of ["https://chatgpt.com/other", "https://evil.example/connector_platform_oauth_redirect"]) {
+      const q = new URLSearchParams({
+        response_type: "code", client_id: client.client_id, redirect_uri: bad,
+        code_challenge: "a".repeat(43), code_challenge_method: "S256", state: "s",
+      });
+      const res = await h.req(`/custom-mcp-auth/authorize?${q}`);
+      assert.equal(res.status, 400);
+      assert.equal(res.headers.get("location"), null);
+    }
+  });
+
+  it("rejects a resource other than the custom MCP endpoint", async () => {
+    const { json: client } = await h.register({ client_name: "ChatGPT", redirect_uris: [CHATGPT_REDIRECT] });
+    const q = new URLSearchParams({
+      response_type: "code", client_id: client.client_id, redirect_uri: CHATGPT_REDIRECT, state: "s",
+      code_challenge: "a".repeat(43), code_challenge_method: "S256", resource: `${PUBLIC}/mcp/`,
+    });
+    const res = await h.req(`/custom-mcp-auth/authorize?${q}`);
+    assert.equal(new URL(res.headers.get("location")!).searchParams.get("error"), "invalid_target");
+  });
+
+  it("leaves OpenProject's native /mcp routes alone", async () => {
+    for (const p of ["/mcp", "/mcp/", "/.well-known/oauth-protected-resource/mcp", "/mcp-auth/authorize"]) {
+      assert.equal((await h.req(p)).status, 404, p);
+    }
   });
 });
