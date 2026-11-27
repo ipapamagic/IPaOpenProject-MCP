@@ -70,6 +70,10 @@ export const confirmTokenArg = z
       "Pass that exact token (with otherwise identical arguments) only after the user approved the preview. Never invent one.",
   );
 
+const TWO_PHASE =
+  " Two-phase: the first call (no confirm_token) only previews and returns a confirm_token; repeat the identical call with it after the user approves.";
+const LOW_IMPACT_TOKEN = "confirm_token is only used for high-impact changes; call again without it.";
+
 /** What a two-phase tool executes, prepared identically in both phases. */
 export interface PreparedChange {
   method: "POST" | "PATCH" | "DELETE";
@@ -496,15 +500,20 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
   tool(
     "remove_work_package_watcher",
     "Remove watcher",
-    "Remove a user from the watchers of a work package.",
-    { id: id("Work package"), user: userRef },
+    "Remove a user from the watchers of a work package." + TWO_PHASE,
+    { id: id("Work package"), user: userRef, confirm_token: confirmTokenArg },
     ANN.remove,
     (a) => {
       const user = a.user === "me" ? uid : a.user;
-      return mutate("remove_work_package_watcher", { work_package: a.id, user }, ["watcher"], async () => {
-        await call({ method: "DELETE", path: `/work_packages/${a.id}/watchers/${user}` });
-        return { workPackage: a.id, watcherRemoved: Number(user) };
-      });
+      return twoPhase("remove_work_package_watcher", { work_package: a.id, user }, ["watcher"], { ...a, user }, async () => ({
+        method: "DELETE",
+        path: `/work_packages/${a.id}/watchers/${user}`,
+        summary: `Remove user #${user} from the watchers of work package #${a.id}.`,
+        execute: async () => {
+          await call({ method: "DELETE", path: `/work_packages/${a.id}/watchers/${user}` });
+          return { workPackage: a.id, watcherRemoved: Number(user) };
+        },
+      }));
     },
   );
 
@@ -536,13 +545,23 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
   tool(
     "delete_work_package_relation",
     "Remove relation",
-    "Delete a relation between work packages (by relation id from list_work_package_relations). The work packages themselves are untouched.",
-    { relationId: id("Relation") },
+    "Delete a relation between work packages (by relation id from list_work_package_relations). The work packages themselves are untouched." +
+      TWO_PHASE,
+    { relationId: id("Relation"), confirm_token: confirmTokenArg },
     ANN.remove,
     (a) =>
-      mutate("delete_work_package_relation", { relation: a.relationId }, ["relation"], async () => {
-        await call({ method: "DELETE", path: `/relations/${a.relationId}` });
-        return { relationDeleted: a.relationId };
+      twoPhase("delete_work_package_relation", { relation: a.relationId }, ["relation"], a, async () => {
+        const rel = await get(`/relations/${a.relationId}`);
+        return {
+          method: "DELETE",
+          path: `/relations/${a.relationId}`,
+          summary: `Delete relation #${a.relationId}${rel.type ? ` (${String(rel.type)})` : ""}.`,
+          details: { from: rel._links?.from?.title ?? rel._links?.from?.href ?? null, to: rel._links?.to?.title ?? rel._links?.to?.href ?? null },
+          execute: async () => {
+            await call({ method: "DELETE", path: `/relations/${a.relationId}` });
+            return { relationDeleted: a.relationId };
+          },
+        };
       }),
   );
 
@@ -679,7 +698,8 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
   tool(
     "create_version",
     "Create version",
-    "Create a version (milestone/sprint) in a project. Needs the 'manage versions' permission there.",
+    "Create a version (milestone/sprint) in a project. Needs the 'manage versions' permission there. " +
+      "Sharing other than \"none\" exposes the version to other projects and is two-phase (preview + confirm_token).",
     {
       project: projectRef,
       name: nonBlank(60),
@@ -688,24 +708,43 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
       endDate: isoDate.optional(),
       status: versionStatus.default("open"),
       sharing: versionSharing.default("none"),
+      confirm_token: confirmTokenArg,
     },
     ANN.create,
-    (a) =>
-      mutate("create_version", { project: a.project }, ["version"], async () => {
+    (a) => {
+      const build = async () => {
         if (a.startDate && a.endDate && a.startDate > a.endDate) throw new ToolInputError("startDate must not be after endDate");
         const pid = await resolveProjectId(op, uid, a.project);
         const body: Hal = { name: a.name, status: a.status, sharing: a.sharing, _links: { definingProject: { href: api("projects", pid) } } };
         if (a.description !== undefined) body.description = { raw: a.description };
         if (a.startDate) body.startDate = a.startDate;
         if (a.endDate) body.endDate = a.endDate;
-        return mapVersion(await call({ method: "POST", path: "/versions", json: body }));
-      }),
+        return body;
+      };
+      if (a.sharing === "none") {
+        if (a.confirm_token !== undefined) return reject("create_version", new ToolInputError(LOW_IMPACT_TOKEN));
+        return mutate("create_version", { project: a.project }, ["version"], async () =>
+          mapVersion(await call({ method: "POST", path: "/versions", json: await build() })),
+        );
+      }
+      return twoPhase("create_version", { project: a.project, sharing: a.sharing }, ["version", "sharing"], a, async () => {
+        const body = await build();
+        return {
+          method: "POST",
+          path: "/versions",
+          body,
+          summary: `Create version "${a.name}" in project ${a.project} shared with "${a.sharing}" (visible to other projects).`,
+          execute: async () => mapVersion(await call({ method: "POST", path: "/versions", json: body })),
+        };
+      });
+    },
   );
 
   tool(
     "update_version",
     "Update version",
-    "Change name, description, dates, status or sharing of a version. Requires the updatedAt you last read (precondition).",
+    "Change name, description, dates, status or sharing of a version. Requires the updatedAt you last read (precondition). " +
+      "Changing sharing (visibility to other projects) is two-phase (preview + confirm_token).",
     {
       id: id("Version"),
       expectedUpdatedAt,
@@ -715,6 +754,7 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
       endDate: isoDate.nullable().optional(),
       status: versionStatus.optional(),
       sharing: versionSharing.optional(),
+      confirm_token: confirmTokenArg,
     },
     ANN.update,
     (a) => {
@@ -723,10 +763,27 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
       if (a.description !== undefined) body.description = { raw: a.description };
       const fields = Object.keys(body);
       if (!fields.length) return nothing("update_version");
-      return mutate("update_version", { version: a.id }, fields, async () => {
+      const check = async () => {
         if (a.startDate && a.endDate && a.startDate > a.endDate) throw new ToolInputError("startDate must not be after endDate");
-        await assertUnchanged(`/versions/${a.id}`, a.expectedUpdatedAt, `version #${a.id}`);
-        return mapVersion(await call({ method: "PATCH", path: `/versions/${a.id}`, json: body }));
+        return assertUnchanged(`/versions/${a.id}`, a.expectedUpdatedAt, `version #${a.id}`);
+      };
+      if (a.sharing === undefined) {
+        if (a.confirm_token !== undefined) return reject("update_version", new ToolInputError(LOW_IMPACT_TOKEN));
+        return mutate("update_version", { version: a.id }, fields, async () => {
+          await check();
+          return mapVersion(await call({ method: "PATCH", path: `/versions/${a.id}`, json: body }));
+        });
+      }
+      return twoPhase("update_version", { version: a.id }, fields, a, async () => {
+        const cur = await check();
+        return {
+          method: "PATCH",
+          path: `/versions/${a.id}`,
+          body,
+          summary: `Update version #${a.id} "${cur.name ?? ""}", changing sharing from "${String(cur.sharing ?? "?")}" to "${a.sharing}".`,
+          details: { currentSharing: cur.sharing ?? null },
+          execute: async () => mapVersion(await call({ method: "PATCH", path: `/versions/${a.id}`, json: body })),
+        };
       });
     },
   );
@@ -906,7 +963,6 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
 
   if (!cfg.enableDestructiveTools) return;
 
-  const TWO_PHASE = " Two-phase: the first call (no confirm_token) only previews and returns a confirm_token; repeat the identical call with it after the user approves.";
 
   tool(
     "delete_work_package",

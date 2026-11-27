@@ -94,12 +94,12 @@ MCP client ──Bearer opmcp_at_…──▶ nginx ─/custom-mcp/────�
 | `change_work_package_status` | `PATCH /work_packages/{id}` (+ optional comment) | `lockVersion`; workflow enforced by OpenProject |
 | `assign_work_package` | `PATCH /work_packages/{id}` | `lockVersion`; assignee/responsible, `null` clears |
 | `add_work_package_comment` / `update_work_package_comment` | `POST /work_packages/{id}/activities` / `PATCH /activities/{id}` | |
-| `add_work_package_watcher` / `remove_work_package_watcher` | `POST /work_packages/{id}/watchers` / `DELETE …/watchers/{user}` | |
-| `create_work_package_relation` / `delete_work_package_relation` | `POST /work_packages/{id}/relations` / `DELETE /relations/{id}` | no self-relations |
+| `add_work_package_watcher` / `remove_work_package_watcher` | `POST /work_packages/{id}/watchers` / `DELETE …/watchers/{user}` | remove: **two-phase** |
+| `create_work_package_relation` / `delete_work_package_relation` | `POST /work_packages/{id}/relations` / `DELETE /relations/{id}` | no self-relations; delete: **two-phase** |
 | `upload_work_package_attachment` | `POST /work_packages/{id}/attachments` (multipart) | inline base64 only, `MAX_ATTACHMENT_BYTES` |
 | `list_time_entry_activities` | `POST /time_entries/form` (validation only) | |
 | `create_time_entry` / `update_time_entry` | `POST /time_entries` / `PATCH /time_entries/{id}` | update: **`expectedUpdatedAt` precondition** |
-| `create_version` / `update_version` | `POST /versions` / `PATCH /versions/{id}` | update: `expectedUpdatedAt`; sharing ≠ `system` |
+| `create_version` / `update_version` | `POST /versions` / `PATCH /versions/{id}` | update: `expectedUpdatedAt`; sharing ≠ `system`; create with sharing ≠ `none` or any sharing change: **two-phase** |
 | `add_project_member` / `update_project_member_roles` | `POST /memberships` / `PATCH /memberships/{id}` | **two-phase**; project memberships only; update: `expectedUpdatedAt` |
 | `create_project` / `update_project` | `POST /projects` / `PATCH /projects/{id}` | **two-phase**; update: `expectedUpdatedAt`; archive/delete not offered here |
 | `set_notification_read` | `POST /notifications/{id}/read_ian` / `unread_ian` | own notifications, reversible |
@@ -124,11 +124,14 @@ Tokens are single use: a presented token is spent on every attempt, matching or 
 a substitute value. Only a SHA-256 of each token is held, in process memory (a restart invalidates outstanding
 tokens); tokens are never logged. Audit lines record phase 1 as `outcome: "preview"`.
 
-Two-phase tools: `create_project`, `update_project`, `add_project_member`, `update_project_member_roles`, every
-destructive tool, and the generic tool's high-impact targets (project create/update/archive, **project copy**,
-memberships, bulk notification marking, every `DELETE`). Low-impact project/work-package changes (work
-packages, comments, watchers, relations, attachments, time entries, versions, news, queries, own single
-notifications) execute directly; the MCP client's own tool-approval UI is their only confirmation.
+Two-phase tools: `create_project`, `update_project`, `add_project_member`, `update_project_member_roles`,
+`remove_work_package_watcher`, `delete_work_package_relation`, `create_version`/`update_version` when they set or
+change version sharing, every destructive tool, and the generic tool's high-impact targets (project
+create/update/archive/visibility, **project copy**, memberships, bulk notification marking, version `sharing`,
+query `public`, every `DELETE`). Other low-impact project/work-package changes (work packages, comments, adding
+watchers/relations, attachments, time entries, versions, news, queries, own single notifications) execute
+directly; the MCP client's own tool-approval UI is their only confirmation. Passing a `confirm_token` to a
+low-impact call is refused rather than ignored.
 
 **What this does and does not guarantee.** The token proves that a preview of *exactly this* request was
 produced by the server shortly before, for this user, and it makes invented, guessed, replayed or
@@ -148,11 +151,12 @@ before approving phase 2.
   `lockVersion`.
 - **Default deny.** Only these (method, path shape) pairs are executed (`GENERIC_WRITE_ALLOWLIST` in
   `src/api-tools.ts`; `{id}` numeric, `{ref}` project id/identifier); anything else is refused before any
-  upstream call:
+  upstream call. Any dotted segment / format suffix (`users.json`, `work_packages/7.json`, …) is refused
+  outright:
 
   | impact | allowed |
   | --- | --- |
-  | low (direct) | `POST work_packages[/form]`, `POST projects/{ref}/work_packages[/form]`, `PATCH work_packages/{id}` (lockVersion), `POST work_packages/{id}/form\|activities\|watchers\|relations\|file_links`, `PATCH activities/{id}`, `PATCH relations/{id}`, `POST time_entries[/form]`, `PATCH time_entries/{id}`, `POST time_entries/{id}/form`, `POST versions[/form]`, `PATCH versions/{id}`, `POST versions/{id}/form` (never `sharing: system`), `POST news`, `PATCH news/{id}`, `POST queries[/form]`, `PATCH queries/{id}[/star\|/unstar]`, `POST notifications/{id}/read_ian\|unread_ian`, `POST projects/form`, `POST projects/{ref}/form`, `POST projects/{ref}/copy/form` |
+  | low (direct) | `POST work_packages[/form]`, `POST projects/{ref}/work_packages[/form]`, `PATCH work_packages/{id}` (lockVersion), `POST work_packages/{id}/form\|activities\|watchers\|relations\|file_links`, `PATCH activities/{id}`, `PATCH relations/{id}`, `POST time_entries[/form]`, `PATCH time_entries/{id}`, `POST time_entries/{id}/form`, `POST versions[/form]`, `PATCH versions/{id}`, `POST versions/{id}/form` (never `sharing: system`; a body setting `sharing` ≠ `none` on create, or any `sharing` on PATCH, is high), `POST news`, `PATCH news/{id}`, `POST queries[/form]`, `PATCH queries/{id}[/star\|/unstar]` (a body with `public` is high), `POST notifications/{id}/read_ian\|unread_ian`, `POST projects/form`, `POST projects/{ref}/form`, `POST projects/{ref}/copy/form` |
   | high (two-phase) | `POST projects`, `PATCH projects/{ref}` (incl. archive), `POST projects/{ref}/copy`, `POST memberships` (body must link a project), `PATCH memberships/{id}` (re-read: project memberships only), `POST notifications/read_ian\|unread_ian` (bulk) |
   | high, only with `ENABLE_DESTRUCTIVE_TOOLS=true` | `DELETE work_packages/{id}`, `relations/{id}`, `time_entries/{id}`, `versions/{id}`, `attachments/{id}`, `news/{id}`, `queries/{id}`, `work_packages/{id}/watchers/{id}`, `file_links/{id}` |
 

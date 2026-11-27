@@ -216,8 +216,11 @@ describe("write tools against OpenProject (user token, permissions, conflicts, v
 
     await h.tool(at, "add_work_package_watcher", { id: 7, user: 55 });
     assert.deepEqual(JSON.parse(lastMutation().body), { user: { href: "/api/v3/users/55" } });
-    const rm = await h.tool(at, "remove_work_package_watcher", { id: 7, user: "me" });
-    assert.equal(rm.isError, false);
+    const direct = await h.tool(at, "remove_work_package_watcher", { id: 7, user: "me" });
+    assert.equal(direct.sc.status, "confirmation_required", "removing a watcher is two-phase");
+    assert.equal(lastMutation().path, "/api/v3/work_packages/7/watchers", "preview did not delete");
+    const { exec: rm } = await h.confirmed(at, "remove_work_package_watcher", { id: 7, user: "me" });
+    assert.equal(rm.isError, false, rm.text);
     assert.equal(lastMutation().path, "/api/v3/work_packages/7/watchers/42");
     assert.equal(lastMutation().method, "DELETE");
 
@@ -227,8 +230,18 @@ describe("write tools against OpenProject (user token, permissions, conflicts, v
     const rels = await h.tool(at, "list_work_package_relations", { id: 7 });
     assert.equal(rels.sc.items[0].type, "blocks");
     assert.deepEqual(JSON.parse(h.state.apiCalls.at(-1)!.query.get("filters")!), [{ involved: { operator: "=", values: ["7"] } }]);
-    const del = await h.tool(at, "delete_work_package_relation", { relationId: 91 });
+    const before = h.mutations().length;
+    const pre = await h.tool(at, "delete_work_package_relation", { relationId: 91 });
+    assert.equal(pre.sc.status, "confirmation_required", "deleting a relation is two-phase");
+    assert.equal(h.mutations().length, before, "preview must not delete");
+    const forged = await h.tool(at, "delete_work_package_relation", { relationId: 91, confirm_token: "delete relation 91" });
+    assert.match(forged.text, /confirm_token is invalid/);
+    const other = await h.tool(at, "delete_work_package_relation", { relationId: 92, confirm_token: pre.sc.confirm_token });
+    assert.match(other.text, /confirm_token is invalid/, "token is bound to the relation id");
+    assert.equal(h.mutations().length, before);
+    const { exec: del } = await h.confirmed(at, "delete_work_package_relation", { relationId: 91 });
     assert.equal(del.sc.relationDeleted, 91);
+    assert.equal(lastMutation().method, "DELETE");
   });
 
   it("attachments: inline base64 multipart upload; presigned download URLs never returned", async () => {
@@ -289,6 +302,34 @@ describe("write tools against OpenProject (user token, permissions, conflicts, v
     const upd = await h.tool(at, "update_version", { id: 4, expectedUpdatedAt: "2026-11-02T00:00:00.000Z", status: "closed" });
     assert.equal(upd.isError, false, upd.text);
     assert.deepEqual(JSON.parse(lastMutation().body), { status: "closed" });
+    const stray = await h.tool(at, "update_version", { id: 4, expectedUpdatedAt: "2026-11-02T00:00:00Z", status: "open", confirm_token: "x" });
+    assert.match(stray.text, /only used for high-impact/);
+  });
+
+  it("versions: sharing (visibility to other projects) changes are two-phase and token-bound", async () => {
+    const before = h.mutations().length;
+    const pre = await h.tool(at, "create_version", { project: "demo", name: "Shared", sharing: "tree" });
+    assert.equal(pre.sc.status, "confirmation_required", pre.text);
+    assert.equal(pre.sc.request.body.sharing, "tree");
+    assert.equal(h.mutations().length, before, "preview must not create");
+    const swapped = await h.tool(at, "create_version", { project: "demo", name: "Shared", sharing: "hierarchy", confirm_token: pre.sc.confirm_token });
+    assert.match(swapped.text, /confirm_token is invalid/, "token is bound to the body");
+    assert.equal(h.mutations().length, before);
+    const { exec: cr } = await h.confirmed(at, "create_version", { project: "demo", name: "Shared", sharing: "tree" });
+    assert.equal(cr.isError, false, cr.text);
+    assert.equal(JSON.parse(lastMutation().body).sharing, "tree");
+
+    const args = { id: 4, expectedUpdatedAt: "2026-11-02T00:00:00Z", sharing: "descendants" };
+    const up = await h.tool(at, "update_version", args);
+    assert.equal(up.sc.status, "confirmation_required");
+    assert.equal(up.sc.details.currentSharing, "none");
+    const { exec } = await h.confirmed(at, "update_version", args);
+    assert.equal(exec.isError, false, exec.text);
+    assert.deepEqual(JSON.parse(lastMutation().body), { sharing: "descendants" });
+    const replay = await h.tool(at, "update_version", { ...args, confirm_token: up.sc.confirm_token });
+    assert.equal(replay.isError, false, "first token was never used");
+    const again = await h.tool(at, "update_version", { ...args, confirm_token: up.sc.confirm_token });
+    assert.match(again.text, /confirm_token is invalid/, "single use");
   });
 
   it("project membership: add/update within a project (two-phase); global memberships refused", async () => {

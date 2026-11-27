@@ -156,7 +156,10 @@ export const WRITE_TOOLS = [
   "create_project", "update_project", "set_notification_read",
 ];
 /** Dedicated tools that are two-phase (preview + server-issued confirm_token). */
-export const TWO_PHASE_TOOLS = ["add_project_member", "update_project_member_roles", "create_project", "update_project"];
+export const TWO_PHASE_TOOLS = [
+  "add_project_member", "update_project_member_roles", "create_project", "update_project",
+  "remove_work_package_watcher", "delete_work_package_relation", "create_version", "update_version",
+];
 export const DESTRUCTIVE_TOOLS = ["delete_attachment", "delete_time_entry", "delete_version", "delete_work_package", "remove_project_member"];
 
 export const HOST = "op.example.test";
@@ -449,7 +452,7 @@ const membership = (id: number) => {
 
 /** GET paths served by mockWrite (everything else falls back to the read fixtures above). */
 export const WRITE_MOCK_GET =
-  /^\/(work_packages\/\d+(\/(watchers|attachments))?|statuses|priorities|types|roles|relations|principals|memberships(\/\d+)?|time_entries(\/\d+)?|versions\/\d+|projects\/(demo|secret|1|2)(\/(types|versions|categories|available_assignees))?|notifications|news|attachments\/\d+)$/;
+  /^\/(work_packages\/\d+(\/(watchers|attachments))?|statuses|priorities|types|roles|relations(\/\d+)?|principals|memberships(\/\d+)?|time_entries(\/\d+)?|versions\/\d+|projects\/(demo|secret|1|2)(\/(types|versions|categories|available_assignees))?|notifications|news|attachments\/\d+)$/;
 
 function mockWrite(state: MockState, method: string, p: string, raw: string, url: URL): { status: number; body?: unknown; headers?: Record<string, string> } | null {
   let b: Record<string, any> = {};
@@ -547,6 +550,9 @@ function mockWrite(state: MockState, method: string, p: string, raw: string, url
   if ((m = /^\/work_packages\/(\d+)\/relations$/.exec(p)) && method === "POST") {
     return { status: 201, body: { _type: "Relation", id: 91, type: b.type, _links: { from: { href: `/api/v3/work_packages/${m[1]}` }, to: b._links?.to } } };
   }
+  if (method === "GET" && (m = /^\/relations\/(\d+)$/.exec(p))) {
+    return { status: 200, body: { _type: "Relation", id: Number(m[1]), type: "blocks", _links: { from: { href: "/api/v3/work_packages/7", title: "Fix login" }, to: { href: "/api/v3/work_packages/8", title: "Other" } } } };
+  }
   if (method === "DELETE" && /^\/relations\/\d+$/.test(p)) return { status: 204 };
   if ((m = /^\/work_packages\/(\d+)\/attachments$/.exec(p))) {
     if (method === "GET") return coll([{ _type: "Attachment", id: 11, fileName: "a.txt", fileSize: 3, downloadLocation: { href: "https://s3.example/a.txt?X-Amz-Signature=SECRET" }, _links: { downloadLocation: { href: "https://s3.example/a.txt?X-Amz-Signature=SECRET" } } }]);
@@ -569,7 +575,7 @@ function mockWrite(state: MockState, method: string, p: string, raw: string, url
   // ---- versions ----
   if (method === "POST" && p === "/versions") return { status: 201, body: { _type: "Version", id: 40, name: b.name, status: b.status, sharing: b.sharing, _links: b._links } };
   if ((m = /^\/versions\/(\d+)$/.exec(p))) {
-    if (method === "GET") return { status: 200, body: { _type: "Version", id: Number(m[1]), name: "v1", updatedAt: "2026-11-02T00:00:00Z", _links: {} } };
+    if (method === "GET") return { status: 200, body: { _type: "Version", id: Number(m[1]), name: "v1", sharing: "none", updatedAt: "2026-11-02T00:00:00Z", _links: {} } };
     if (method === "PATCH") return { status: 200, body: { _type: "Version", id: Number(m[1]), name: b.name ?? "v1", _links: {} } };
     if (method === "DELETE") return { status: 204 };
   }

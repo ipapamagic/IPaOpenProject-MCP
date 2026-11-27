@@ -140,6 +140,8 @@ interface Rule {
   impact: Impact;
   /** Synchronous body checks (throw ToolInputError). */
   check?: (body: Hal | undefined, segs: string[]) => void;
+  /** Raises a `low` rule to `high` for this particular body (visibility/sharing changes). */
+  escalate?: (body: Hal | undefined) => boolean;
   /** Needs a read-only upstream precondition check (see registerGenericWriteTool). */
   precondition?: "projectMembership";
   /** Human description for previews and docs. */
@@ -152,6 +154,11 @@ const hasLock = (body: Hal | undefined) => {
 const noSystemSharing = (body: Hal | undefined) => {
   if (body?.sharing === "system") throw new ToolInputError("Refused: system-wide version sharing is global administration and not offered via MCP.");
 };
+/** Version sharing other than "none" (or any sharing change) exposes the version to other projects. */
+const sharingChange = (body: Hal | undefined) => body !== undefined && "sharing" in body && body.sharing !== "none";
+const sharingTouched = (body: Hal | undefined) => body !== undefined && "sharing" in body;
+/** Making a query public (or changing its public flag) changes who can see it. */
+const publicTouched = (body: Hal | undefined) => body !== undefined && "public" in body;
 const projectMembershipBody = (body: Hal | undefined) => {
   const href = body?._links?.project?.href;
   if (typeof href !== "string" || !/^\/api\/v3\/projects\/(\d{1,12}|[a-z][a-z0-9_-]{0,99})$/.test(href)) {
@@ -185,15 +192,15 @@ export const GENERIC_WRITE_ALLOWLIST: readonly Rule[] = [
   { method: "POST", pattern: "time_entries/form", impact: "low", what: "validate a time entry (nothing saved)" },
   { method: "PATCH", pattern: "time_entries/:id", impact: "low", what: "update a time entry" },
   { method: "POST", pattern: "time_entries/:id/form", impact: "low", what: "validate a time entry change (nothing saved)" },
-  { method: "POST", pattern: "versions", impact: "low", check: noSystemSharing, what: "create a version" },
+  { method: "POST", pattern: "versions", impact: "low", check: noSystemSharing, escalate: sharingChange, what: "create a version" },
   { method: "POST", pattern: "versions/form", impact: "low", check: noSystemSharing, what: "validate a version (nothing saved)" },
-  { method: "PATCH", pattern: "versions/:id", impact: "low", check: noSystemSharing, what: "update a version" },
+  { method: "PATCH", pattern: "versions/:id", impact: "low", check: noSystemSharing, escalate: sharingTouched, what: "update a version" },
   { method: "POST", pattern: "versions/:id/form", impact: "low", check: noSystemSharing, what: "validate a version change (nothing saved)" },
   { method: "POST", pattern: "news", impact: "low", what: "publish project news" },
   { method: "PATCH", pattern: "news/:id", impact: "low", what: "edit project news" },
-  { method: "POST", pattern: "queries", impact: "low", what: "save a work package query" },
+  { method: "POST", pattern: "queries", impact: "low", escalate: publicTouched, what: "save a work package query" },
   { method: "POST", pattern: "queries/form", impact: "low", what: "validate a query (nothing saved)" },
-  { method: "PATCH", pattern: "queries/:id", impact: "low", what: "update a saved query" },
+  { method: "PATCH", pattern: "queries/:id", impact: "low", escalate: publicTouched, what: "update a saved query" },
   { method: "PATCH", pattern: "queries/:id/star", impact: "low", what: "star a query" },
   { method: "PATCH", pattern: "queries/:id/unstar", impact: "low", what: "unstar a query" },
   // ---- own notifications ----
@@ -245,6 +252,11 @@ export function writePolicy(cfg: Config, method: WriteMethod, path: string, segm
     if (!cfg.enableDestructiveTools) throw new ToolInputError("Refused: deletes are disabled on this MCP server (ENABLE_DESTRUCTIVE_TOOLS is off).");
     if (body !== undefined) throw new ToolInputError("DELETE takes no body.");
   }
+  // Format suffixes / dotted segments (e.g. users.json, 7.xml) are never part of an allowlisted shape:
+  // refuse them explicitly so no router-level suffix handling can turn them into a different resource.
+  if (segments.some((s) => s.includes("."))) {
+    throw new ToolInputError(`Refused: ${method} /api/v3${path} contains a '.' segment or format suffix (e.g. .json); write paths must be plain allowlisted resource paths.`);
+  }
   const rule = GENERIC_WRITE_ALLOWLIST.find((r) => r.method === method && matches(r.pattern, segments));
   if (!rule) {
     throw new ToolInputError(
@@ -253,7 +265,8 @@ export function writePolicy(cfg: Config, method: WriteMethod, path: string, segm
     );
   }
   rule.check?.(body, segments);
-  return { impact: method === "DELETE" ? "high" : rule.impact, rule };
+  const impact: Impact = method === "DELETE" || rule.impact === "high" || rule.escalate?.(body) ? "high" : "low";
+  return { impact, rule };
 }
 
 /** Generic mutation tool (registered only for write-scoped tokens). */
@@ -272,7 +285,7 @@ export function registerGenericWriteTool(server: McpServer, d: WriteDeps, mutate
         "method POST or PATCH" +
         (cfg.enableDestructiveTools ? " or DELETE" : "") +
         "; body is the HAL JSON payload OpenProject documents for that endpoint. OpenProject enforces your permissions. " +
-        "High-impact targets (projects, project copy, memberships, bulk notification marking" +
+        "High-impact targets (projects, project copy, memberships, bulk notification marking, version sharing and query public/visibility changes" +
         (cfg.enableDestructiveTools ? ", every DELETE" : "") +
         ") are two-phase: the first call (no confirm_token) only previews and returns a server-issued confirm_token; repeat the identical call " +
         "with it only after the user approves. Work package PATCH needs lockVersion. POST to a .../form endpoint validates without saving.",

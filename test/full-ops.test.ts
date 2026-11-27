@@ -30,6 +30,14 @@ const ADMIN_TARGETS: Array<["POST" | "PATCH" | "DELETE", string]> = [
   ["POST", "/api/v3/projects/demo/storages"], ["PATCH", "/api/v3/work_packages/7/unknown"], ["POST", "/api/v3/projects/form/copy"],
 ];
 
+/** Suffix / dotted-segment spellings that must never reach upstream (Rails would map users.json to users). */
+const SUFFIX_TARGETS: Array<["POST" | "PATCH" | "DELETE", string]> = [
+  ["POST", "/api/v3/users.json"], ["PATCH", "/api/v3/users/55.json"], ["DELETE", "/api/v3/users/55.json"],
+  ["POST", "/api/v3/work_packages.json"], ["PATCH", "/api/v3/work_packages/7.json"], ["POST", "/api/v3/projects.json"],
+  ["PATCH", "/api/v3/projects/demo.json"], ["POST", "/api/v3/projects/demo/copy.json"], ["POST", "/api/v3/memberships.json"],
+  ["POST", "/api/v3/storages.json"], ["PATCH", "/api/v3/days/week.json"], ["DELETE", "/api/v3/relations/9.xml"],
+];
+
 async function writeLogin(h: Harness) {
   return (await h.fullLogin({ scope: WRITE, allowWrite: true })).tokens;
 }
@@ -90,6 +98,26 @@ describe("generic API write allowlist (unit)", () => {
     const destr = cfg({ ENABLE_DESTRUCTIVE_TOOLS: "true" });
     assert.equal(pol(destr, "DELETE", "/api/v3/relations/9"), "high");
     assert.throws(() => pol(destr, "DELETE", "/api/v3/relations/9", {}), /no body/);
+  });
+
+  it("refuses format suffixes and dotted segments (users.json, 7.json, ...) on every write path", () => {
+    const destr = cfg({ ENABLE_DESTRUCTIVE_TOOLS: "true" });
+    for (const [m, p] of SUFFIX_TARGETS) {
+      assert.throws(() => pol(destr, m, p, m === "DELETE" ? undefined : { lockVersion: 1 }), /format suffix/, `${m} ${p}`);
+    }
+  });
+
+  it("visibility changes escalate otherwise low-impact targets to two-phase", () => {
+    const def = cfg();
+    assert.equal(pol(def, "POST", "/api/v3/versions", { name: "v" }), "low");
+    assert.equal(pol(def, "POST", "/api/v3/versions", { name: "v", sharing: "none" }), "low");
+    assert.equal(pol(def, "POST", "/api/v3/versions", { name: "v", sharing: "tree" }), "high");
+    assert.equal(pol(def, "PATCH", "/api/v3/versions/4", { name: "v" }), "low");
+    assert.equal(pol(def, "PATCH", "/api/v3/versions/4", { sharing: "none" }), "high");
+    assert.equal(pol(def, "POST", "/api/v3/queries", { name: "q" }), "low");
+    assert.equal(pol(def, "POST", "/api/v3/queries", { name: "q", public: true }), "high");
+    assert.equal(pol(def, "PATCH", "/api/v3/queries/3", { public: false }), "high");
+    assert.equal(pol(def, "PATCH", "/api/v3/projects/demo", { public: true }), "high");
   });
 
   it("config: generic tools default off; admin paths can no longer be enabled; token TTL bounded", () => {
@@ -385,6 +413,35 @@ describe("full operations: projects, notifications and the allowlisted generic t
     }
     assert.equal(h.mutations().length, 0);
     assert.equal(h.state.apiCalls.length, 0, "not even a read was sent upstream");
+  });
+
+  it("refuses .json/format-suffixed write paths before any upstream call, with or without a token", async () => {
+    for (const [method, path] of SUFFIX_TARGETS.filter(([m]) => m !== "DELETE")) {
+      const r = await h.tool(at, "openproject_api_write", { method, path, body: { name: "x", lockVersion: 1 } });
+      assert.equal(r.isError, true, `${method} ${path}`);
+      assert.match(r.text, /format suffix/, `${method} ${path}`);
+      const t = await h.tool(at, "openproject_api_write", { method, path, body: { name: "x" }, confirm_token: "opmcp_ct_" + "C".repeat(43) });
+      assert.equal(t.isError, true, `${method} ${path} with token`);
+    }
+    assert.equal(h.state.apiCalls.length, 0, "nothing was sent upstream");
+  });
+
+  it("generic version sharing / public query changes cannot skip the two-phase token", async () => {
+    const shared = { method: "POST", path: "/api/v3/versions", body: { name: "S", sharing: "tree", _links: { definingProject: { href: "/api/v3/projects/1" } } } };
+    const pre = await h.tool(at, "openproject_api_write", shared);
+    assert.equal(pre.sc.status, "confirmation_required", pre.text);
+    assert.equal(h.mutations().length, 0, "preview has no side effect");
+    const forged = await h.tool(at, "openproject_api_write", { ...shared, confirm_token: "POST /api/v3/versions" });
+    assert.match(forged.text, REFUSED);
+    const swapped = await h.tool(at, "openproject_api_write", { ...shared, body: { ...shared.body, sharing: "hierarchy" }, confirm_token: pre.sc.confirm_token });
+    assert.match(swapped.text, REFUSED);
+    assert.equal(h.mutations().length, 0);
+    const { exec } = await h.confirmed(at, "openproject_api_write", shared);
+    assert.equal(exec.isError, false, exec.text);
+    assert.equal(h.mutations().length, 1);
+    const q = await h.tool(at, "openproject_api_write", { method: "PATCH", path: "/api/v3/queries/3", body: { public: true } });
+    assert.equal(q.sc.status, "confirmation_required");
+    assert.equal(h.mutations().length, 1);
   });
 
   it("openproject_api_get reads arbitrary API v3 resources with GET only and strips signed URLs (read-only token)", async () => {
