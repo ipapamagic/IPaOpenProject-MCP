@@ -7,7 +7,7 @@ Cloudflare Tunnel (openproject.<domain>) ─▶ Futron 127.0.0.1:8081
   └─ nginx stream mux (stream-conf.d/tzuchi-8081-mux.conf): plain HTTP ─▶ 127.0.0.1:18081
        └─ /etc/nginx/conf.d/openproject.conf  (server_name openproject.<domain>, listen 18081)
             ├─ include snippets/openproject-mcp.locations.conf   ◀── added by this deploy
-            │     /ipabot-openproject-mcp, /ipabot-openproject-mcp/, /ipabot-openproject-mcp-auth, /ipabot-openproject-mcp-auth/, exact corresponding /.well-known paths ─▶ 127.0.0.1:18086
+            │     /custom-mcp, /custom-mcp/, /custom-mcp-auth, /custom-mcp-auth/, exact corresponding /.well-known paths ─▶ 127.0.0.1:18086
             └─ location /  ─▶ 127.0.0.1:18084 (openproject-web-1, untouched)
 ```
 
@@ -48,20 +48,20 @@ reload → verify (baseline unchanged, health 200, metadata 200, unauthenticated
 ## Enabling OAuth (needs an OpenProject admin)
 
 1. OpenProject → Administration → Authentication → OAuth applications → New:
-   redirect URI `https://openproject.<domain>/ipabot-openproject-mcp-auth/callback`, scope `api_v3`, confidential.
+   redirect URI `https://openproject.<domain>/custom-mcp-auth/callback`, scope `api_v3`, confidential.
 2. On Futron edit `/srv/openproject-mcp/.env`: set `OPENPROJECT_OAUTH_CLIENT_ID` and
    `OPENPROJECT_OAUTH_CLIENT_SECRET`.
 3. `cd /srv/openproject-mcp && sudo docker compose --env-file release.env up -d --force-recreate`
-4. `curl -s -H 'Host: openproject.<domain>' http://127.0.0.1:18081/ipabot-openproject-mcp-auth/readyz?deep=1` → `ready`.
-5. Add `https://openproject.<domain>/ipabot-openproject-mcp/` as a remote MCP server in the client.
+4. `curl -s -H 'Host: openproject.<domain>' http://127.0.0.1:18081/custom-mcp-auth/readyz?deep=1` → `ready`.
+5. Add `https://openproject.<domain>/custom-mcp/` as a remote MCP server in the client.
 
 ## Verify
 
 ```sh
 H='Host: openproject.<domain>'; L=http://127.0.0.1:18081
-curl -s -H "$H" $L/ipabot-openproject-mcp-auth/healthz
-curl -s -H "$H" $L/ipabot-openproject-mcp-auth/readyz
-curl -si -H "$H" -X POST -H 'content-type: application/json' -d '{}' $L/ipabot-openproject-mcp/ | grep -i www-authenticate
+curl -s -H "$H" $L/custom-mcp-auth/healthz
+curl -s -H "$H" $L/custom-mcp-auth/readyz
+curl -si -H "$H" -X POST -H 'content-type: application/json' -d '{}' $L/custom-mcp/ | grep -i www-authenticate
 curl -s -o /dev/null -w '%{http_code}\n' -H "$H" $L/login
 ```
 

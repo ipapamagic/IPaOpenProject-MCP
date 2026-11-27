@@ -290,8 +290,8 @@ describe("configuration", () => {
     assert.throws(() => loadConfig({ ...base, MCP_PATH: "/x", AUTH_PATH: "/x/auth" }), ConfigError);
     const c = loadConfig(base);
     assert.deepEqual(c.allowedHosts, [HOST]);
-    assert.equal(c.mcpPath, "/ipabot-openproject-mcp");
-    assert.equal(c.authPath, "/ipabot-openproject-mcp-auth");
+    assert.equal(c.mcpPath, "/custom-mcp");
+    assert.equal(c.authPath, "/custom-mcp-auth");
   });
 });
 

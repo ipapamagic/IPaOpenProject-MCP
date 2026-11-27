@@ -6,9 +6,9 @@ Read-only [Model Context Protocol](https://modelcontextprotocol.io) server for *
 it on the same domain behind the existing nginx, routed by path.
 
 ```
-MCP client ──Bearer opmcp_at_…──▶ nginx ─/ipabot-openproject-mcp/──────▶ openproject-mcp ──Bearer (upstream token)──▶ OpenProject /api/v3
-     │                                   ─/ipabot-openproject-mcp-auth/─▶   (OAuth AS)    ──/oauth/token (confidential)─▶ OpenProject OAuth
-     └─ browser: consent page → OpenProject login/authorize → /ipabot-openproject-mcp-auth/callback → client redirect
+MCP client ──Bearer opmcp_at_…──▶ nginx ─/custom-mcp/──────▶ openproject-mcp ──Bearer (upstream token)──▶ OpenProject /api/v3
+     │                                   ─/custom-mcp-auth/─▶   (OAuth AS)    ──/oauth/token (confidential)─▶ OpenProject OAuth
+     └─ browser: consent page → OpenProject login/authorize → /custom-mcp-auth/callback → client redirect
 ```
 
 ## Security model
@@ -41,17 +41,17 @@ MCP client ──Bearer opmcp_at_…──▶ nginx ─/ipabot-openproject-mcp/�
 
 ## Endpoints
 
-The production-safe defaults are `MCP_PATH=/ipabot-openproject-mcp` and
-`AUTH_PATH=/ipabot-openproject-mcp-auth`; `/mcp` remains reserved for OpenProject's native MCP route:
+The production-safe defaults are `MCP_PATH=/custom-mcp` and
+`AUTH_PATH=/custom-mcp-auth`; `/mcp` remains reserved for OpenProject's native MCP route:
 
 | path | purpose |
 | --- | --- |
-| `POST /ipabot-openproject-mcp/` (and `/ipabot-openproject-mcp`) | MCP Streamable HTTP endpoint (stateless, JSON responses). 401 + `WWW-Authenticate: Bearer resource_metadata=…` without a token |
-| `/ipabot-openproject-mcp-auth/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/ipabot-openproject-mcp` | RFC 9728 metadata |
-| `/ipabot-openproject-mcp-auth/.well-known/oauth-authorization-server`, `/.well-known/oauth-authorization-server/ipabot-openproject-mcp-auth` | RFC 8414 metadata (issuer `…/ipabot-openproject-mcp-auth`) |
-| `/ipabot-openproject-mcp-auth/register`, `/authorize`, `/authorize/decision`, `/callback`, `/token`, `/revoke` | OAuth AS |
-| `/ipabot-openproject-mcp-auth/healthz`, `/healthz` | liveness |
-| `/ipabot-openproject-mcp-auth/readyz`, `/readyz` (`?deep=1` also probes OpenProject) | readiness: DB + upstream OAuth client configured |
+| `POST /custom-mcp/` (and `/custom-mcp`) | MCP Streamable HTTP endpoint (stateless, JSON responses). 401 + `WWW-Authenticate: Bearer resource_metadata=…` without a token |
+| `/custom-mcp-auth/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/custom-mcp` | RFC 9728 metadata |
+| `/custom-mcp-auth/.well-known/oauth-authorization-server`, `/.well-known/oauth-authorization-server/custom-mcp-auth` | RFC 8414 metadata (issuer `…/custom-mcp-auth`) |
+| `/custom-mcp-auth/register`, `/authorize`, `/authorize/decision`, `/callback`, `/token`, `/revoke` | OAuth AS |
+| `/custom-mcp-auth/healthz`, `/healthz` | liveness |
+| `/custom-mcp-auth/readyz`, `/readyz` (`?deep=1` also probes OpenProject) | readiness: DB + upstream OAuth client configured |
 
 ## Configuration
 
@@ -65,7 +65,7 @@ Without `OPENPROJECT_OAUTH_CLIENT_ID/SECRET` the service runs (health OK, readin
 *Administration → Authentication → OAuth applications → + Add*
 
 - Name: `MCP` (any)
-- Redirect URI: `<PUBLIC_BASE_URL><AUTH_PATH>/callback` (e.g. `https://openproject.example.com/ipabot-openproject-mcp-auth/callback`)
+- Redirect URI: `<PUBLIC_BASE_URL><AUTH_PATH>/callback` (e.g. `https://openproject.example.com/custom-mcp-auth/callback`)
 - Scopes: `api_v3`
 - Confidential: **yes**; client credentials user: none
 
