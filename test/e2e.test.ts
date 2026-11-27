@@ -130,6 +130,10 @@ class Harness {
       OPENPROJECT_OAUTH_CLIENT_SECRET: CLIENT_SECRET,
       TOKEN_ENCRYPTION_KEY: KEY,
       DATABASE_PATH: ":memory:",
+      // Most protocol fixtures intentionally exercise custom prefixes; production
+      // defaults are separately checked below and reserve OpenProject's /mcp.
+      MCP_PATH: "/mcp",
+      AUTH_PATH: "/mcp-auth",
       ...env,
     });
     this.store = new Store(":memory:");
@@ -286,8 +290,8 @@ describe("configuration", () => {
     assert.throws(() => loadConfig({ ...base, MCP_PATH: "/x", AUTH_PATH: "/x/auth" }), ConfigError);
     const c = loadConfig(base);
     assert.deepEqual(c.allowedHosts, [HOST]);
-    assert.equal(c.mcpPath, "/mcp");
-    assert.equal(c.authPath, "/mcp-auth");
+    assert.equal(c.mcpPath, "/ipabot-openproject-mcp");
+    assert.equal(c.authPath, "/ipabot-openproject-mcp-auth");
   });
 });
 

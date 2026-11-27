@@ -42,6 +42,22 @@ LOG_LEVEL=info
 ENV
   )
 fi
+# Keep public route configuration in sync while preserving the host-managed
+# encryption key and OAuth credentials. This intentionally releases /mcp back
+# to OpenProject when the configured independent prefix changes.
+set_route_env() {
+  local key="$1" value="$2" file="$REMOTE_DIR/.env" tmp
+  tmp="$(mktemp "$REMOTE_DIR/.env.route.XXXXXX")"
+  awk -v key="$key" -v value="$value" '
+    index($0, key "=") == 1 { print key "=" value; seen=1; next }
+    { print }
+    END { if (!seen) print key "=" value }
+  ' "$file" > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$file"
+}
+set_route_env MCP_PATH "$MCP_PATH"
+set_route_env AUTH_PATH "$AUTH_PATH"
 chmod 600 "$REMOTE_DIR/.env"
 
 # ---- release pointer (previous kept for rollback) ----

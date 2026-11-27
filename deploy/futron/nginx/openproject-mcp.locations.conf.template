@@ -1,6 +1,7 @@
 # Rendered by deploy.sh into /etc/nginx/snippets/openproject-mcp.locations.conf and
-# included from the existing OpenProject server block. Only exact MCP/MCP-auth paths
-# are routed here; "/", "/login" and "/oauth/*" continue to reach OpenProject.
+# included from the existing OpenProject server block. Only the configured independent
+# IPa MCP/OAuth prefixes are routed here; OpenProject's native /mcp, "/", "/login"
+# and "/oauth/*" continue to reach OpenProject.
 
 location = ${AUTH_PATH} {
     return 308 ${AUTH_PATH}/;

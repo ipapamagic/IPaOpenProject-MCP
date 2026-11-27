@@ -10,9 +10,9 @@ export interface Config {
   host: string;
   /** Public origin clients use, e.g. https://openproject.example.com (no trailing slash). */
   publicBaseUrl: string;
-  /** Path of the MCP endpoint, e.g. /mcp (served at both /mcp and /mcp/). */
+  /** Path of the MCP endpoint, e.g. /ipabot-openproject-mcp (served with and without a trailing slash). */
   mcpPath: string;
-  /** Prefix for OAuth/AS endpoints, e.g. /mcp-auth. */
+  /** Prefix for OAuth/AS endpoints, e.g. /ipabot-openproject-mcp-auth. */
   authPath: string;
   /** Host header values accepted (DNS-rebinding protection). */
   allowedHosts: string[];
@@ -120,8 +120,10 @@ export function loadConfig(env: Env = process.env): Config {
   const encryptionKey = Buffer.from(keyRaw, "base64");
   if (encryptionKey.length !== 32) throw new ConfigError("TOKEN_ENCRYPTION_KEY must decode to exactly 32 bytes");
 
-  const mcpPath = pathEnv(env, "MCP_PATH", "/mcp");
-  const authPath = pathEnv(env, "AUTH_PATH", "/mcp-auth");
+  // /mcp is reserved for OpenProject's native MCP endpoint. Keep this service
+  // on a distinct prefix by default so an unset deployment cannot intercept it.
+  const mcpPath = pathEnv(env, "MCP_PATH", "/ipabot-openproject-mcp");
+  const authPath = pathEnv(env, "AUTH_PATH", "/ipabot-openproject-mcp-auth");
   if (mcpPath === authPath || authPath.startsWith(mcpPath + "/") || mcpPath.startsWith(authPath + "/")) {
     throw new ConfigError("MCP_PATH and AUTH_PATH must not overlap");
   }
