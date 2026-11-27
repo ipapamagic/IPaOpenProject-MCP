@@ -194,10 +194,11 @@ export class Store {
       | PendingAuthRow
       | undefined;
   }
-  advancePending(id: string, sealedVerifier: string): boolean {
+  /** consent -> upstream, recording the scope the user actually granted on the consent page. */
+  advancePending(id: string, sealedVerifier: string, grantedScope: string): boolean {
     const r = this.db
-      .prepare("UPDATE pending_auth SET stage = 'upstream', upstream_verifier_sealed = ? WHERE id = ? AND stage = 'consent'")
-      .run(sealedVerifier, id);
+      .prepare("UPDATE pending_auth SET stage = 'upstream', upstream_verifier_sealed = ?, scope = ? WHERE id = ? AND stage = 'consent'")
+      .run(sealedVerifier, grantedScope, id);
     return r.changes === 1;
   }
   /** Atomically consume a pending authorization (single use). */

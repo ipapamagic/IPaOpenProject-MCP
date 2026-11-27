@@ -1,239 +1,298 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import type { Config } from "./config.js";
+import {
+  elements,
+  type Hal,
+  id,
+  isoDate,
+  makeRunner,
+  mapActivity,
+  mapAttachment,
+  mapCategory,
+  mapMembership,
+  mapNamed,
+  mapPrincipal,
+  mapPriority,
+  mapProject,
+  mapRelation,
+  mapStatus,
+  mapTimeEntry,
+  mapType,
+  mapUser,
+  mapVersion,
+  mapWorkPackage,
+  page,
+  pageArgs,
+  projectRef,
+} from "./hal.js";
 import type { Logger } from "./log.js";
-import { OpenProjectClient, UpstreamApiError, UpstreamAuthError } from "./openproject.js";
+import { hasScope, WRITE_SCOPE } from "./oauth.js";
+import type { OpenProjectClient } from "./openproject.js";
+import { registerWriteTools, resolveProjectId, type WriteGuard } from "./write-tools.js";
 
-export const SERVER_INFO = { name: "openproject-mcp", version: "0.1.0" };
+export { mapActivity, mapProject, mapUser, mapWorkPackage } from "./hal.js";
 
-/** Every tool in this release is read-only. Write tools are intentionally absent. */
+export const SERVER_INFO = { name: "openproject-mcp", version: "0.2.0" };
+
+/** Read tools only ever issue GET requests upstream. */
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
 
-type Hal = Record<string, any>;
-
-const linkTitle = (o: Hal, k: string): string | null => o?._links?.[k]?.title ?? null;
-const linkId = (o: Hal, k: string): string | null => {
-  const href: unknown = o?._links?.[k]?.href;
-  if (typeof href !== "string") return null;
-  const m = href.match(/\/([^/]+)$/);
-  return m ? decodeURIComponent(m[1]!) : null;
-};
-const formattable = (v: Hal | undefined | null) => (v && typeof v === "object" ? (v.raw ?? null) : null);
-
-export function mapUser(u: Hal) {
-  return {
-    id: u.id,
-    login: u.login ?? null,
-    name: u.name ?? null,
-    firstName: u.firstName ?? null,
-    lastName: u.lastName ?? null,
-    email: u.email ?? null,
-    admin: u.admin ?? null,
-    status: u.status ?? null,
-    language: u.language ?? null,
-  };
+export interface McpContext {
+  /** OpenProject user id the MCP token was issued for. */
+  userId: string;
+  clientId: string;
+  /** Canonical granted MCP scope string. */
+  scope: string;
 }
 
-export function mapProject(p: Hal) {
-  return {
-    id: p.id,
-    identifier: p.identifier,
-    name: p.name,
-    active: p.active ?? null,
-    public: p.public ?? null,
-    status: linkTitle(p, "status") ?? p.status ?? null,
-    parent: linkTitle(p, "parent"),
-    description: formattable(p.description),
-    createdAt: p.createdAt ?? null,
-    updatedAt: p.updatedAt ?? null,
-  };
+export interface BuildOptions {
+  cfg: Config;
+  writeGuard: WriteGuard;
 }
 
-export function mapWorkPackage(w: Hal, withDescription = false) {
-  return {
-    id: w.id,
-    subject: w.subject,
-    type: linkTitle(w, "type"),
-    status: linkTitle(w, "status"),
-    priority: linkTitle(w, "priority"),
-    project: linkTitle(w, "project"),
-    projectId: linkId(w, "project"),
-    assignee: linkTitle(w, "assignee"),
-    responsible: linkTitle(w, "responsible"),
-    author: linkTitle(w, "author"),
-    version: linkTitle(w, "version"),
-    parent: w._links?.parent?.href ? { id: linkId(w, "parent"), title: linkTitle(w, "parent") } : null,
-    startDate: w.startDate ?? null,
-    dueDate: w.dueDate ?? null,
-    percentageDone: w.percentageDone ?? null,
-    estimatedTime: w.estimatedTime ?? null,
-    createdAt: w.createdAt ?? null,
-    updatedAt: w.updatedAt ?? null,
-    ...(withDescription ? { description: formattable(w.description) } : {}),
-  };
+export function writeToolsEnabled(cfg: Config, scope: string): boolean {
+  return cfg.enableWriteTools && hasScope(scope, WRITE_SCOPE);
 }
 
-export function mapActivity(a: Hal) {
-  return {
-    id: a.id,
-    type: a._type,
-    user: linkTitle(a, "user"),
-    createdAt: a.createdAt ?? null,
-    comment: formattable(a.comment),
-    details: Array.isArray(a.details) ? a.details.map((d: Hal) => d?.raw).filter(Boolean) : [],
-  };
-}
-
-function page(c: Hal, items: unknown[]) {
-  return { total: c.total ?? null, count: c.count ?? items.length, pageSize: c.pageSize ?? null, offset: c.offset ?? null, items };
-}
-
-function ok(data: unknown): CallToolResult {
-  return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data as Record<string, unknown> };
-}
-
-function fail(message: string): CallToolResult {
-  return { content: [{ type: "text", text: message }], isError: true };
-}
-
-const projectRef = z
-  .string()
-  .regex(/^[A-Za-z0-9_-]{1,100}$/, "project id (numeric) or identifier")
-  .describe("Project numeric id or identifier (slug)");
-const pageArgs = {
-  page: z.number().int().min(1).max(10000).default(1).describe("1-based page number"),
-  pageSize: z.number().int().min(1).max(100).default(25).describe("Items per page (max 100)"),
-};
-
-export function buildMcpServer(op: OpenProjectClient, userId: string, log: Logger): McpServer {
+export function buildMcpServer(op: OpenProjectClient, ctx: McpContext, log: Logger, opts: BuildOptions): McpServer {
+  const { userId } = ctx;
+  const canWrite = writeToolsEnabled(opts.cfg, ctx.scope);
   const server = new McpServer(SERVER_INFO, {
     capabilities: { tools: {} },
-    instructions:
-      "Read-only access to OpenProject (API v3) as the authorized user. Use list_projects to discover projects and search_work_packages to find work packages. No tool can modify data.",
+    instructions: canWrite
+      ? "Access to OpenProject (API v3) as the authorized user; OpenProject enforces that user's permissions. " +
+        "Discover with list_projects / search_work_packages, and ids with list_statuses, list_types, list_priorities, " +
+        "list_project_versions, list_project_categories, list_available_assignees, get_work_package_allowed_values. " +
+        "Every work package change needs the current lockVersion from get_work_package; on a conflict error re-read and retry. " +
+        "Only call mutation tools when the user asked for that change."
+      : "Read-only access to OpenProject (API v3) as the authorized user. Use list_projects to discover projects and search_work_packages to find work packages. No tool can modify data (re-authorize with the openproject:write scope to enable changes).",
   });
 
-  const run = async (tool: string, fn: () => Promise<unknown>): Promise<CallToolResult> => {
-    try {
-      return ok(await fn());
-    } catch (e) {
-      if (e instanceof UpstreamAuthError) {
-        log.warn("tool upstream auth failure", { tool, user_id: userId });
-        return fail("OpenProject authorization has expired or was revoked. Please re-authorize this MCP connection.");
-      }
-      if (e instanceof UpstreamApiError) return fail(e.message);
-      log.error("tool failed", { tool, user_id: userId, err: (e as Error).message });
-      return fail("Unexpected error while calling OpenProject.");
-    }
-  };
+  const run = makeRunner(log, userId);
+  const reg = (name: string, title: string, description: string, inputSchema: z.ZodRawShape, fn: (a: any) => Promise<unknown>) =>
+    server.registerTool(name, { title, description, inputSchema, annotations: READ_ONLY }, (a: any) => run(name, () => fn(a)));
+  const get = (path: string, query?: Record<string, string | undefined>) => op.get(userId, path, query) as Promise<Hal>;
+  const listQuery = (filters: Hal[], pg: number, pageSize: number, sortBy?: unknown) => ({
+    filters: JSON.stringify(filters),
+    offset: String(pg),
+    pageSize: String(pageSize),
+    ...(sortBy ? { sortBy: JSON.stringify(sortBy) } : {}),
+  });
+  const pj = (p: string) => `/projects/${encodeURIComponent(p)}`;
 
-  server.registerTool(
-    "get_current_user",
-    { title: "Current OpenProject user", description: "Return the OpenProject user this MCP connection acts as.", inputSchema: {}, annotations: READ_ONLY },
-    () => run("get_current_user", async () => mapUser((await op.get(userId, "/users/me")) as Hal)),
+  reg("get_current_user", "Current OpenProject user", "Return the OpenProject user this MCP connection acts as.", {}, async () =>
+    mapUser(await get("/users/me")),
   );
 
-  server.registerTool(
+  reg(
     "list_projects",
+    "List projects",
+    "List OpenProject projects visible to the current user. Optionally filter by name/identifier text.",
     {
-      title: "List projects",
-      description: "List OpenProject projects visible to the current user. Optionally filter by name/identifier text.",
-      inputSchema: {
-        search: z.string().max(200).optional().describe("Substring matched against project name or identifier"),
-        includeArchived: z.boolean().default(false).describe("Include archived (inactive) projects"),
-        ...pageArgs,
-      },
-      annotations: READ_ONLY,
+      search: z.string().max(200).optional().describe("Substring matched against project name or identifier"),
+      includeArchived: z.boolean().default(false).describe("Include archived (inactive) projects"),
+      ...pageArgs,
     },
-    ({ search, includeArchived, page: pg, pageSize }) =>
-      run("list_projects", async () => {
-        const filters: Hal[] = [];
-        if (!includeArchived) filters.push({ active: { operator: "=", values: ["t"] } });
-        if (search) filters.push({ name_and_identifier: { operator: "~", values: [search] } });
-        const c = (await op.get(userId, "/projects", {
-          filters: JSON.stringify(filters),
-          offset: String(pg),
-          pageSize: String(pageSize),
-          sortBy: JSON.stringify([["name", "asc"]]),
-        })) as Hal;
-        return page(c, (c._embedded?.elements ?? []).map(mapProject));
-      }),
+    async ({ search, includeArchived, page: pg, pageSize }) => {
+      const filters: Hal[] = [];
+      if (!includeArchived) filters.push({ active: { operator: "=", values: ["t"] } });
+      if (search) filters.push({ name_and_identifier: { operator: "~", values: [search] } });
+      const c = await get("/projects", listQuery(filters, pg, pageSize, [["name", "asc"]]));
+      return page(c, elements(c).map(mapProject));
+    },
   );
 
-  server.registerTool(
-    "get_project",
-    {
-      title: "Get project",
-      description: "Get one OpenProject project by numeric id or identifier.",
-      inputSchema: { project: projectRef },
-      annotations: READ_ONLY,
-    },
-    ({ project }) => run("get_project", async () => mapProject((await op.get(userId, `/projects/${encodeURIComponent(project)}`)) as Hal)),
+  reg("get_project", "Get project", "Get one OpenProject project by numeric id or identifier.", { project: projectRef }, async ({ project }) =>
+    mapProject(await get(pj(project))),
   );
 
-  server.registerTool(
+  reg(
     "search_work_packages",
+    "Search work packages",
+    "Search OpenProject work packages (tasks, bugs, features...). Filter by project, status (open/closed/all), assignee, and text in subject or id. Sorted by last update, newest first.",
     {
-      title: "Search work packages",
-      description:
-        "Search OpenProject work packages (tasks, bugs, features...). Filter by project, status (open/closed/all), assignee, and text in subject or id. Sorted by last update, newest first.",
-      inputSchema: {
-        project: projectRef.optional().describe("Limit to this project (id or identifier); includes subprojects"),
-        query: z.string().max(200).optional().describe("Text matched against subject or work package id"),
-        status: z.enum(["open", "closed", "all"]).default("open"),
-        assignee: z
-          .string()
-          .regex(/^(me|\d{1,12})$/)
-          .optional()
-          .describe('"me" for the current user, or a numeric user id'),
-        sortBy: z.enum(["updatedAt", "createdAt", "dueDate", "priority", "id"]).default("updatedAt"),
-        sortDirection: z.enum(["asc", "desc"]).default("desc"),
-        ...pageArgs,
-      },
-      annotations: READ_ONLY,
+      project: projectRef.optional().describe("Limit to this project (id or identifier); includes subprojects"),
+      query: z.string().max(200).optional().describe("Text matched against subject or work package id"),
+      status: z.enum(["open", "closed", "all"]).default("open"),
+      assignee: z
+        .string()
+        .regex(/^(me|\d{1,12})$/)
+        .optional()
+        .describe('"me" for the current user, or a numeric user id'),
+      sortBy: z.enum(["updatedAt", "createdAt", "dueDate", "priority", "id"]).default("updatedAt"),
+      sortDirection: z.enum(["asc", "desc"]).default("desc"),
+      ...pageArgs,
     },
-    (a) =>
-      run("search_work_packages", async () => {
-        const filters: Hal[] = [];
-        if (a.status === "open") filters.push({ status: { operator: "o", values: [] } });
-        if (a.status === "closed") filters.push({ status: { operator: "c", values: [] } });
-        if (a.assignee) filters.push({ assignee: { operator: "=", values: [a.assignee] } });
-        if (a.query) filters.push({ subjectOrId: { operator: "**", values: [a.query] } });
-        const path = a.project ? `/projects/${encodeURIComponent(a.project)}/work_packages` : "/work_packages";
-        const c = (await op.get(userId, path, {
-          filters: JSON.stringify(filters),
-          offset: String(a.page),
-          pageSize: String(a.pageSize),
-          sortBy: JSON.stringify([[a.sortBy, a.sortDirection]]),
-        })) as Hal;
-        return page(c, (c._embedded?.elements ?? []).map((w: Hal) => mapWorkPackage(w)));
-      }),
+    async (a) => {
+      const filters: Hal[] = [];
+      if (a.status === "open") filters.push({ status: { operator: "o", values: [] } });
+      if (a.status === "closed") filters.push({ status: { operator: "c", values: [] } });
+      if (a.assignee) filters.push({ assignee: { operator: "=", values: [a.assignee] } });
+      if (a.query) filters.push({ subjectOrId: { operator: "**", values: [a.query] } });
+      const path = a.project ? `${pj(a.project)}/work_packages` : "/work_packages";
+      const c = await get(path, listQuery(filters, a.page, a.pageSize, [[a.sortBy, a.sortDirection]]));
+      return page(c, elements(c).map((w) => mapWorkPackage(w)));
+    },
   );
 
-  server.registerTool(
+  reg(
     "get_work_package",
-    {
-      title: "Get work package",
-      description: "Get one work package by id, including its description.",
-      inputSchema: { id: z.number().int().min(1).describe("Work package id") },
-      annotations: READ_ONLY,
-    },
-    ({ id }) => run("get_work_package", async () => mapWorkPackage((await op.get(userId, `/work_packages/${id}`)) as Hal, true)),
+    "Get work package",
+    "Get one work package by id, including its description, ids of its status/type/priority/assignee/version/category, and its lockVersion (needed for any change).",
+    { id: id("Work package") },
+    async ({ id: wp }) => mapWorkPackage(await get(`/work_packages/${wp}`), true),
   );
 
-  server.registerTool(
+  reg(
     "list_work_package_activities",
-    {
-      title: "List work package activities",
-      description: "List the activity journal (comments and field changes) of a work package, oldest first.",
-      inputSchema: { id: z.number().int().min(1).describe("Work package id") },
-      annotations: READ_ONLY,
+    "List work package activities",
+    "List the activity journal (comments and field changes) of a work package, oldest first.",
+    { id: id("Work package") },
+    async ({ id: wp }) => {
+      const c = await get(`/work_packages/${wp}/activities`);
+      return page(c, elements(c).map(mapActivity));
     },
-    ({ id }) =>
-      run("list_work_package_activities", async () => {
-        const c = (await op.get(userId, `/work_packages/${id}/activities`)) as Hal;
-        return page(c, (c._embedded?.elements ?? []).map(mapActivity));
-      }),
   );
+
+  reg(
+    "list_work_package_watchers",
+    "List work package watchers",
+    "List users watching a work package.",
+    { id: id("Work package") },
+    async ({ id: wp }) => {
+      const c = await get(`/work_packages/${wp}/watchers`);
+      return page(c, elements(c).map(mapPrincipal));
+    },
+  );
+
+  reg(
+    "list_work_package_relations",
+    "List work package relations",
+    "List relations (relates, blocks, precedes, duplicates, ...) involving a work package.",
+    { id: id("Work package") },
+    async ({ id: wp }) => {
+      const c = await get("/relations", { filters: JSON.stringify([{ involved: { operator: "=", values: [String(wp)] } }]), pageSize: "100" });
+      return page(c, elements(c).map(mapRelation));
+    },
+  );
+
+  reg(
+    "list_work_package_attachments",
+    "List work package attachments",
+    "List attachment metadata (name, size, type, author) of a work package. File contents are not downloaded.",
+    { id: id("Work package") },
+    async ({ id: wp }) => {
+      const c = await get(`/work_packages/${wp}/attachments`);
+      return page(c, elements(c).map(mapAttachment));
+    },
+  );
+
+  reg("list_statuses", "List statuses", "List all work package statuses (id, name, closed flag).", {}, async () => {
+    const c = await get("/statuses");
+    return page(c, elements(c).map(mapStatus));
+  });
+
+  reg("list_priorities", "List priorities", "List all work package priorities.", {}, async () => {
+    const c = await get("/priorities");
+    return page(c, elements(c).map(mapPriority));
+  });
+
+  reg(
+    "list_types",
+    "List types",
+    "List work package types; with a project, only the types enabled in that project.",
+    { project: projectRef.optional() },
+    async ({ project }) => {
+      const c = await get(project ? `${pj(project)}/types` : "/types");
+      return page(c, elements(c).map(mapType));
+    },
+  );
+
+  reg("list_project_versions", "List project versions", "List versions (milestones/sprints) available in a project.", { project: projectRef }, async ({ project }) => {
+    const c = await get(`${pj(project)}/versions`);
+    return page(c, elements(c).map(mapVersion));
+  });
+
+  reg("list_project_categories", "List project categories", "List work package categories of a project.", { project: projectRef }, async ({ project }) => {
+    const c = await get(`${pj(project)}/categories`);
+    return page(c, elements(c).map(mapCategory));
+  });
+
+  reg(
+    "list_available_assignees",
+    "List available assignees",
+    "List principals that can be assigned to work packages in a project.",
+    { project: projectRef },
+    async ({ project }) => {
+      const c = await get(`${pj(project)}/available_assignees`);
+      return page(c, elements(c).map(mapPrincipal));
+    },
+  );
+
+  reg(
+    "search_principals",
+    "Search users and groups",
+    "Search users/groups visible to you by name, optionally only members of a project.",
+    {
+      query: z.string().min(1).max(100).optional().describe("Name/login/email substring"),
+      project: projectRef.optional().describe("Only members of this project"),
+      ...pageArgs,
+    },
+    async ({ query, project, page: pg, pageSize }) => {
+      const filters: Hal[] = [{ status: { operator: "=", values: ["1"] } }];
+      if (query) filters.push({ any_name_attribute: { operator: "~", values: [query] } });
+      if (project) filters.push({ member: { operator: "=", values: [String(await resolveProjectId(op, userId, project))] } });
+      const c = await get("/principals", listQuery(filters, pg, pageSize));
+      return page(c, elements(c).map(mapPrincipal));
+    },
+  );
+
+  reg(
+    "list_project_members",
+    "List project members",
+    "List memberships (principal + roles) of a project.",
+    { project: projectRef, ...pageArgs },
+    async ({ project, page: pg, pageSize }) => {
+      const pid = await resolveProjectId(op, userId, project);
+      const c = await get("/memberships", listQuery([{ project: { operator: "=", values: [String(pid)] } }], pg, pageSize));
+      return page(c, elements(c).map(mapMembership));
+    },
+  );
+
+  reg("list_roles", "List roles", "List roles that can be given to project members.", {}, async () => {
+    const c = await get("/roles");
+    return page(c, elements(c).map(mapNamed));
+  });
+
+  reg(
+    "list_time_entries",
+    "List time entries",
+    "List logged time, filtered by project, work package, user and date range. Newest first.",
+    {
+      project: projectRef.optional(),
+      workPackage: id("Work package").optional(),
+      user: z
+        .string()
+        .regex(/^(me|\d{1,12})$/)
+        .optional()
+        .describe('"me" or a numeric user id'),
+      from: isoDate.optional().describe("Spent on or after (YYYY-MM-DD)"),
+      to: isoDate.optional().describe("Spent on or before (YYYY-MM-DD)"),
+      ...pageArgs,
+    },
+    async (a) => {
+      const filters: Hal[] = [];
+      if (a.project) filters.push({ project: { operator: "=", values: [String(await resolveProjectId(op, userId, a.project))] } });
+      if (a.workPackage) filters.push({ work_package: { operator: "=", values: [String(a.workPackage)] } });
+      if (a.user) filters.push({ user: { operator: "=", values: [a.user === "me" ? userId : a.user] } });
+      if (a.from || a.to) filters.push({ spent_on: { operator: "<>d", values: [a.from ?? "", a.to ?? ""] } });
+      const c = await get("/time_entries", listQuery(filters, a.page, a.pageSize, [["spent_on", "desc"]]));
+      return page(c, elements(c).map(mapTimeEntry));
+    },
+  );
+
+  if (canWrite) registerWriteTools(server, { op, ctx, log, cfg: opts.cfg, guard: opts.writeGuard, run });
 
   return server;
 }

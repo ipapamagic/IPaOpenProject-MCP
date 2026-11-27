@@ -55,13 +55,28 @@ reload → verify (baseline unchanged, health 200, metadata 200, unauthenticated
 4. `curl -s -H 'Host: openproject.<domain>' http://127.0.0.1:18081/custom-mcp-auth/readyz?deep=1` → `ready`.
 5. Add `https://openproject.<domain>/custom-mcp/` as a remote MCP server in the client.
 
+## Write tools (v0.2.0)
+
+- No OpenProject-side change: the existing OAuth application with scope `api_v3` already acts with the
+  user's own permissions. Do **not** add a "client credentials user" to it.
+- New optional `.env` keys (defaults shown): `ENABLE_WRITE_TOOLS=true`, `ENABLE_DESTRUCTIVE_TOOLS=false`,
+  `MAX_ATTACHMENT_BYTES=5242880`, `WRITE_RATE_LIMIT_PER_MINUTE=60`. Leaving them unset is the intended
+  production setting. To ship v0.2.0 read-only, set `ENABLE_WRITE_TOOLS=false` before recreating.
+- nginx: the MCP locations now set `client_max_body_size 8m` (base64 attachments); auth/discovery locations
+  keep `1m`. The directive moved from the shared proxy-params snippet into each location, so redeploy both
+  snippets together (deploy.sh does). If `MAX_ATTACHMENT_BYTES` is raised, raise the MCP limit to at least
+  `ceil(MAX_ATTACHMENT_BYTES/3)*4 + 256k`.
+- Existing MCP connections stay read-only; users reconnect and tick "也允許寫入" on the consent page.
+- Audit: `docker logs openproject-mcp | grep '"msg":"audit"'` (ids, field names and outcome only).
+
 ## Verify
 
 ```sh
 H='Host: openproject.<domain>'; L=http://127.0.0.1:18081
 curl -s -H "$H" $L/custom-mcp-auth/healthz
 curl -s -H "$H" $L/custom-mcp-auth/readyz
-curl -si -H "$H" -X POST -H 'content-type: application/json' -d '{}' $L/custom-mcp/ | grep -i www-authenticate
+curl -si -H "$H" -X POST -H 'content-type: application/json' -d '{}' $L/custom-mcp/ | grep -i www-authenticate   # scope="openproject:read openproject:write"
+curl -s -H "$H" $L/.well-known/oauth-protected-resource/custom-mcp      # scopes_supported
 curl -s -o /dev/null -w '%{http_code}\n' -H "$H" $L/login
 ```
 

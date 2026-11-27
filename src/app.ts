@@ -1,13 +1,14 @@
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import express, { type NextFunction, type Request, type Response } from "express";
 import type { Config } from "./config.js";
-import { upstreamConfigured, urls } from "./config.js";
+import { mcpBodyLimitBytes, upstreamConfigured, urls } from "./config.js";
 import { hashToken } from "./crypto.js";
 import { now, Store } from "./db.js";
 import type { Logger } from "./log.js";
-import { authorizationServerMetadata, createOAuthRouter, normalizeResource, protectedResourceMetadata, READ_SCOPE } from "./oauth.js";
+import { authorizationServerMetadata, createOAuthRouter, normalizeResource, protectedResourceMetadata, READ_SCOPE, supportedScopes } from "./oauth.js";
 import { OpenProjectClient } from "./openproject.js";
 import { buildMcpServer, SERVER_INFO } from "./tools.js";
+import { WriteGuard } from "./write-tools.js";
 
 export interface AppDeps {
   cfg: Config;
@@ -25,6 +26,7 @@ export function createApp({ cfg, store, log, fetchImpl }: AppDeps) {
   const u = urls(cfg);
   const op = new OpenProjectClient(cfg, store, log, fetchImpl);
   const allowedHosts = new Set(cfg.allowedHosts.map(normHost));
+  const writeGuard = new WriteGuard(cfg.writeRateLimitPerMinute);
 
   app.disable("x-powered-by");
   app.set("trust proxy", cfg.trustProxy);
@@ -92,7 +94,7 @@ export function createApp({ cfg, store, log, fetchImpl }: AppDeps) {
   };
 
   const challenge = (res: Response, status: number, error?: string, desc?: string) => {
-    const parts = [`Bearer resource_metadata="${u.protectedResourceMetadata}"`, `scope="${READ_SCOPE}"`];
+    const parts = [`Bearer resource_metadata="${u.protectedResourceMetadata}"`, `scope="${supportedScopes(cfg).join(" ")}"`];
     if (error) parts.push(`error="${error}"`);
     if (desc) parts.push(`error_description="${desc}"`);
     res.set({ "WWW-Authenticate": parts.join(", "), "Cache-Control": "no-store" });
@@ -113,14 +115,22 @@ export function createApp({ cfg, store, log, fetchImpl }: AppDeps) {
     if (!row.scope.split(" ").includes(READ_SCOPE)) return challenge(res, 403, "insufficient_scope");
     res.locals.userId = row.user_id;
     res.locals.clientId = row.client_id;
+    res.locals.scope = row.scope;
     next();
   };
 
   app.options(mcpPaths, mcpCors, (_req, res) => {
     res.sendStatus(204);
   });
-  app.post(mcpPaths, mcpCors, bearer, express.json({ limit: "1mb" }), async (req, res) => {
-    const server = buildMcpServer(op, res.locals.userId as string, log);
+  // Body limit is sized for one base64 attachment (MAX_ATTACHMENT_BYTES) plus the JSON-RPC envelope;
+  // it is only parsed after bearer authentication.
+  app.post(mcpPaths, mcpCors, bearer, express.json({ limit: mcpBodyLimitBytes(cfg) }), async (req, res) => {
+    const server = buildMcpServer(
+      op,
+      { userId: res.locals.userId as string, clientId: res.locals.clientId as string, scope: res.locals.scope as string },
+      log,
+      { cfg, writeGuard },
+    );
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
       void transport.close();

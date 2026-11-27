@@ -15,10 +15,66 @@ export class UpstreamApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** OpenProject `errorIdentifier` (urn:openproject-org:api:v3:errors:...), safe to log. */
+    readonly errorId: string | null = null,
   ) {
     super(message);
     this.name = "UpstreamApiError";
   }
+}
+
+/** Optimistic-locking / precondition failure: the resource changed since the caller read it. */
+export class UpstreamConflictError extends UpstreamApiError {
+  constructor(message: string, errorId: string | null = null) {
+    super(409, message, errorId);
+    this.name = "UpstreamConflictError";
+  }
+}
+
+export type ApiMethod = "GET" | "POST" | "PATCH" | "DELETE";
+
+export interface ApiRequest {
+  method: ApiMethod;
+  /** Path below /api/v3, built only from validated ids/identifiers. */
+  path: string;
+  query?: Record<string, string | undefined>;
+  /** JSON body (HAL). */
+  json?: unknown;
+  /** Multipart body (attachment upload). */
+  form?: () => FormData;
+}
+
+/** Paths are assembled from validated parts only; this is a last line of defence (no traversal, no scheme/host). */
+const SAFE_PATH = /^\/[A-Za-z0-9_\-./%]*$/;
+
+function describeApiError(status: number, text: string): { message: string; errorId: string | null } {
+  let b: Record<string, any> = {};
+  try {
+    b = JSON.parse(text);
+  } catch {
+    /* non-JSON */
+  }
+  const errorId = typeof b.errorIdentifier === "string" ? b.errorIdentifier.slice(0, 200) : null;
+  const parts: string[] = [];
+  const embedded = Array.isArray(b._embedded?.errors) ? (b._embedded.errors as Record<string, any>[]) : [];
+  if (embedded.length > 0) {
+    for (const e of embedded.slice(0, 10)) {
+      if (typeof e.message === "string") {
+        const attr = typeof e._embedded?.details?.attribute === "string" ? `${e._embedded.details.attribute}: ` : "";
+        parts.push(attr + e.message);
+      }
+    }
+  } else if (typeof b.message === "string") {
+    const attr = typeof b._embedded?.details?.attribute === "string" ? `${b._embedded.details.attribute}: ` : "";
+    parts.push(attr + b.message);
+  }
+  const detail = parts.length ? `: ${parts.join("; ").slice(0, 2000)}` : "";
+  let prefix = `OpenProject API returned HTTP ${status}`;
+  if (status === 403) prefix = "OpenProject denied this action for your account (HTTP 403)";
+  else if (status === 404) prefix = "Not found, or not visible to your OpenProject account (HTTP 404)";
+  else if (status === 413) prefix = "Payload too large for OpenProject (HTTP 413)";
+  else if (status === 422) prefix = "OpenProject rejected the change (HTTP 422)";
+  return { message: prefix + detail, errorId };
 }
 
 export interface UpstreamTokens {
@@ -39,8 +95,10 @@ const TIMEOUT_MS = 15_000;
 
 /**
  * Talks to OpenProject as an OAuth client (confidential) and calls API v3 on behalf of
- * a user. Only GET requests are ever issued against the API (read-only first release).
+ * a user, always with that user's own upstream token (never a service account), so every
+ * read and write is subject to the user's OpenProject permissions.
  * MCP-issued tokens are never forwarded upstream; upstream tokens never leave this service.
+ * Redirects are never followed (no request, and no token, can be steered to another host).
  */
 export class OpenProjectClient {
   private readonly u;
@@ -170,43 +228,65 @@ export class OpenProjectClient {
   }
 
   private async rawGet(path: string, accessToken: string, query?: Record<string, string | undefined>): Promise<unknown> {
-    if (!path.startsWith("/") || path.includes("..")) throw new Error("invalid api path");
-    const url = new URL(this.u.upstreamApi + path);
-    for (const [k, v] of Object.entries(query ?? {})) if (v !== undefined) url.searchParams.set(k, v);
+    return this.raw({ method: "GET", path, query }, accessToken);
+  }
+
+  private async raw(req: ApiRequest, accessToken: string): Promise<unknown> {
+    if (!SAFE_PATH.test(req.path) || req.path.includes("..") || req.path.includes("//")) throw new Error("invalid api path");
+    const url = new URL(this.u.upstreamApi + req.path);
+    for (const [k, v] of Object.entries(req.query ?? {})) if (v !== undefined) url.searchParams.set(k, v);
+    const extra: Record<string, string> = { authorization: `Bearer ${accessToken}`, accept: "application/hal+json" };
+    let body: string | FormData | undefined;
+    if (req.json !== undefined) {
+      extra["content-type"] = "application/json";
+      body = JSON.stringify(req.json);
+    } else if (req.form) {
+      body = req.form(); // fetch sets the multipart boundary itself
+    }
     const res = await this.fetchImpl(url, {
-      method: "GET",
-      headers: this.headers({ authorization: `Bearer ${accessToken}`, accept: "application/hal+json" }),
+      method: req.method,
+      headers: this.headers(extra),
+      body,
       redirect: "manual",
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(req.form ? TIMEOUT_MS * 4 : TIMEOUT_MS),
     });
     const text = await res.text();
     if (res.status === 401) throw new UpstreamAuthError("upstream rejected access token");
+    if (res.status >= 300 && res.status < 400) throw new UpstreamApiError(502, `OpenProject answered with an unexpected redirect (HTTP ${res.status}); not followed`);
     if (!res.ok) {
-      let msg = `OpenProject API returned HTTP ${res.status}`;
-      try {
-        const b = JSON.parse(text);
-        if (typeof b.message === "string") msg += `: ${b.message}`;
-      } catch {
-        /* ignore */
+      const { message, errorId } = describeApiError(res.status, text);
+      if (res.status === 409 || errorId?.endsWith(":UpdateConflict")) {
+        throw new UpstreamConflictError(
+          "Conflict: the resource was modified by someone else since you read it (stale lockVersion). " +
+            "Re-read it, reconcile the changes and retry with the current lockVersion." +
+            (message.includes(": ") ? ` (${message.slice(message.indexOf(": ") + 2)})` : ""),
+          errorId,
+        );
       }
-      throw new UpstreamApiError(res.status, msg);
+      throw new UpstreamApiError(res.status, message, errorId);
     }
+    if (res.status === 204 || text.trim() === "") return null;
     return JSON.parse(text);
   }
 
-  /** Read-only API call as a user. Retries once after a forced refresh on 401. */
-  async get(userId: string, path: string, query?: Record<string, string | undefined>): Promise<unknown> {
+  /** API call as a user. Retries once after a forced refresh on 401 (a 401 means the request was not executed). */
+  async request(userId: string, req: ApiRequest): Promise<unknown> {
     const token = await this.accessTokenFor(userId);
     try {
-      return await this.rawGet(path, token, query);
+      return await this.raw(req, token);
     } catch (e) {
       if (!(e instanceof UpstreamAuthError)) throw e;
       const g = this.store.getGrant(userId);
       if (!g) throw e;
       this.store.upsertGrant({ ...g, access_sealed: null, access_expires_at: null });
       const fresh = await this.accessTokenFor(userId);
-      return this.rawGet(path, fresh, query);
+      return this.raw(req, fresh);
     }
+  }
+
+  /** Read-only API call as a user. */
+  get(userId: string, path: string, query?: Record<string, string | undefined>): Promise<unknown> {
+    return this.request(userId, { method: "GET", path, query });
   }
 
   /** Lightweight reachability probe used by readiness (no credentials). */

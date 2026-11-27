@@ -7,9 +7,24 @@ import { now, Store, type ClientRow, type PendingAuthRow } from "./db.js";
 import type { Logger } from "./log.js";
 import { OpenProjectClient, UpstreamApiError, UpstreamAuthError } from "./openproject.js";
 
-/** The only scope offered in the first (read-only) release. */
+/** Read access (GET only). Every MCP token carries it. */
 export const READ_SCOPE = "openproject:read";
-export const SUPPORTED_SCOPES = [READ_SCOPE];
+/** Create/modify data as the user. Implies read. Offered only when ENABLE_WRITE_TOOLS is on. */
+export const WRITE_SCOPE = "openproject:write";
+
+export function supportedScopes(cfg: Config): string[] {
+  return cfg.enableWriteTools ? [READ_SCOPE, WRITE_SCOPE] : [READ_SCOPE];
+}
+
+/** Canonical scope string: read is always present, write implies read, stable order. */
+export function canonicalScope(parts: Iterable<string>): string {
+  const set = new Set(parts);
+  return set.has(WRITE_SCOPE) ? `${READ_SCOPE} ${WRITE_SCOPE}` : READ_SCOPE;
+}
+
+export function hasScope(scope: string, wanted: string): boolean {
+  return scope.split(" ").includes(wanted);
+}
 
 const CSRF_COOKIE = "opmcp_csrf";
 
@@ -22,9 +37,9 @@ export function protectedResourceMetadata(cfg: Config) {
   return {
     resource: u.resource,
     authorization_servers: [u.issuer],
-    scopes_supported: SUPPORTED_SCOPES,
+    scopes_supported: supportedScopes(cfg),
     bearer_methods_supported: ["header"],
-    resource_name: "OpenProject MCP (read-only)",
+    resource_name: cfg.enableWriteTools ? "OpenProject MCP" : "OpenProject MCP (read-only)",
   };
 }
 
@@ -36,7 +51,7 @@ export function authorizationServerMetadata(cfg: Config) {
     token_endpoint: u.token,
     revocation_endpoint: u.revoke,
     ...(cfg.allowDynamicClientRegistration ? { registration_endpoint: u.register } : {}),
-    scopes_supported: SUPPORTED_SCOPES,
+    scopes_supported: supportedScopes(cfg),
     response_types_supported: ["code"],
     response_modes_supported: ["query"],
     grant_types_supported: ["authorization_code", "refresh_token"],
@@ -147,7 +162,7 @@ html,body{background:${C.pageBg};color:${C.text}}
 body{font-family:system-ui,-apple-system,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem}
 .card{border:1px solid ${C.border};border-radius:12px;padding:1.5rem;background:${C.pageBg}}h1{font-size:1.25rem}
 code{background:${C.codeBg};color:${C.text};padding:.1rem .3rem;border-radius:4px;word-break:break-all}
-ul{padding-left:1.2rem}.row{display:flex;flex-wrap:wrap;gap:.75rem;margin-top:1.5rem}
+ul{padding-left:1.2rem}label.check{display:flex;gap:.5rem;align-items:flex-start;font-weight:600}label.check input{width:1.1rem;height:1.1rem;margin-top:.15rem;accent-color:${C.primary.bg}}.row{display:flex;flex-wrap:wrap;gap:.75rem;margin-top:1.5rem}
 button{flex:1 1 10rem;min-height:2.75rem;padding:.7rem;border-radius:8px;font:inherit;font-size:1rem;font-weight:600;line-height:1.3;cursor:pointer;
 -webkit-appearance:none;appearance:none;color:${C.secondary.fg};-webkit-text-fill-color:${C.secondary.fg};background:${C.secondary.bg};border:1px solid ${C.secondary.border}}
 button:hover{color:${C.secondaryHover.fg};-webkit-text-fill-color:${C.secondaryHover.fg};background:${C.secondaryHover.bg};border-color:${C.secondaryHover.border}}
@@ -229,12 +244,14 @@ function oauthError(res: Response, status: number, error: string, description?: 
   res.status(status).json({ error, ...(description ? { error_description: description } : {}) });
 }
 
-function parseScope(raw: unknown): string | null {
+/** Validates a requested scope; omitted = read only (least privilege). Returns the canonical scope or null. */
+function parseScope(raw: unknown, cfg: Config): string | null {
   if (raw === undefined || raw === "") return READ_SCOPE;
-  if (typeof raw !== "string") return null;
+  if (typeof raw !== "string" || raw.length > 200) return null;
   const parts = [...new Set(raw.split(" ").filter(Boolean))];
-  if (parts.length === 0) return READ_SCOPE;
-  return parts.every((s) => SUPPORTED_SCOPES.includes(s)) ? parts.join(" ") : null;
+  const supported = supportedScopes(cfg);
+  if (!parts.every((s) => supported.includes(s))) return null;
+  return canonicalScope(parts);
 }
 
 /** Authenticates the client at the token/revocation endpoints. */
@@ -346,7 +363,7 @@ export function createOAuthRouter({ cfg, store, op, log }: OAuthDeps): Router {
     if (!Array.isArray(responseTypes) || responseTypes.some((t) => t !== "code")) {
       return oauthError(res, 400, "invalid_client_metadata", "unsupported response_types");
     }
-    if (b.scope !== undefined && parseScope(b.scope) === null) {
+    if (b.scope !== undefined && parseScope(b.scope, cfg) === null) {
       return oauthError(res, 400, "invalid_client_metadata", "unsupported scope");
     }
     const name = typeof b.client_name === "string" && b.client_name.trim() ? b.client_name.trim().slice(0, 100) : "Unnamed MCP client";
@@ -371,7 +388,7 @@ export function createOAuthRouter({ cfg, store, op, log }: OAuthDeps): Router {
       token_endpoint_auth_method: method,
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
-      scope: READ_SCOPE,
+      scope: supportedScopes(cfg).join(" "),
     });
   });
 
@@ -395,8 +412,8 @@ export function createOAuthRouter({ cfg, store, op, log }: OAuthDeps): Router {
     const challenge = str("code_challenge");
     if (!challenge || !/^[A-Za-z0-9\-_]{43}$/.test(challenge)) return fail("invalid_request", "code_challenge (S256) required");
     if (str("code_challenge_method") !== "S256") return fail("invalid_request", "code_challenge_method must be S256");
-    const scope = parseScope(q.scope);
-    if (!scope) return fail("invalid_scope", `supported scopes: ${SUPPORTED_SCOPES.join(" ")}`);
+    const scope = parseScope(q.scope, cfg);
+    if (!scope) return fail("invalid_scope", `supported scopes: ${supportedScopes(cfg).join(" ")}`);
     const resource = str("resource") ?? u.resource;
     if (normalizeResource(resource) !== normalizeResource(u.resource)) return fail("invalid_target", "unknown resource");
     if (!upstreamConfigured(cfg)) return fail("temporarily_unavailable", "upstream OpenProject OAuth client is not configured");
@@ -418,6 +435,7 @@ export function createOAuthRouter({ cfg, store, op, log }: OAuthDeps): Router {
       expires_at: now() + cfg.pendingAuthTtlSec,
     });
     res.append("Set-Cookie", `${CSRF_COOKIE}=${encodeURIComponent(csrf)}; Max-Age=${cfg.pendingAuthTtlSec}; ${cookieBase}`);
+    const writeRequested = hasScope(scope, WRITE_SCOPE);
     const redirectHost = (() => {
       try {
         const x = new URL(target!);
@@ -431,13 +449,22 @@ export function createOAuthRouter({ cfg, store, op, log }: OAuthDeps): Router {
       200,
       "授權 MCP 存取 OpenProject",
       `<h1>授權 MCP client 存取 OpenProject</h1>
-<p><strong>${esc(client.client_name)}</strong> 要求以你的 OpenProject 身分讀取資料。</p>
+<p><strong>${esc(client.client_name)}</strong> 要求以你的 OpenProject 身分${writeRequested ? "讀取與修改" : "讀取"}資料。</p>
 <p class="muted">完成後將導回：<code>${esc(redirectHost)}</code><br>Client ID：<code>${esc(client.client_id)}</code></p>
-<p>授權範圍（唯讀）：</p>
-<ul><li>讀取目前登入使用者資訊</li><li>讀取你有權限的專案</li><li>讀取工作項目（work packages）與其活動紀錄</li></ul>
-<p class="muted">此 MCP 不會建立、修改或刪除任何 OpenProject 資料。同意後會導向 OpenProject 登入並確認授權。若你不認得此 client，請按「拒絕」。</p>
+<p>一律包含（唯讀）：</p>
+<ul><li>讀取目前登入使用者資訊</li><li>讀取你有權限的專案、成員、版本、分類、類型與狀態</li><li>讀取工作項目（work packages）、活動紀錄、關聯、關注者、附件資訊與工時</li></ul>
 <form method="post" action="${esc(cfg.authPath)}/authorize/decision">
 <input type="hidden" name="request_id" value="${esc(id)}">
+${
+  cfg.enableWriteTools
+    ? `<p><label class="check"><input type="checkbox" name="allow_write" value="1"${writeRequested ? " checked" : ""}> 也允許<strong>寫入</strong>（${esc(WRITE_SCOPE)}）</label></p>
+<ul class="muted"><li>建立／修改工作項目、變更狀態與指派、留言</li><li>新增／移除關注者與關聯、上傳附件</li><li>登記／修改工時、建立／修改版本、管理專案成員角色</li></ul>
+<p class="muted">所有寫入都以你的 OpenProject 帳號執行，受你在 OpenProject 的權限限制；不包含系統管理、全域設定或使用者管理。${
+        cfg.enableDestructiveTools ? "此伺服器已啟用刪除類操作（仍需明確確認）。" : "刪除類操作未啟用。"
+      }未勾選則只授予唯讀。</p>`
+    : `<p class="muted">此 MCP 不會建立、修改或刪除任何 OpenProject 資料。</p>`
+}
+<p class="muted">同意後會導向 OpenProject 登入並確認授權。若你不認得此 client，請按「拒絕」。</p>
 <div class="row"><button type="submit" name="decision" value="deny">拒絕</button>
 <button type="submit" name="decision" value="approve" class="primary">同意並前往 OpenProject 登入</button></div></form>`,
     );
@@ -454,8 +481,12 @@ export function createOAuthRouter({ cfg, store, op, log }: OAuthDeps): Router {
       log.info("consent denied", { client_id: p.client_id });
       return returnToClient(res, p.redirect_uri, { error: "access_denied", error_description: "user denied", state: p.client_state, iss: u.issuer });
     }
+    // The user decides the final scope on the consent page: write only if explicitly ticked
+    // (and offered by this server). Unticking downgrades the grant to read-only.
+    const granted = canonicalScope(cfg.enableWriteTools && req.body?.allow_write === "1" ? [READ_SCOPE, WRITE_SCOPE] : [READ_SCOPE]);
     const verifier = randomToken(48);
-    if (!store.advancePending(id, sealer.seal(verifier, `pkce:${id}`))) return errorPage(res, 409, "授權請求已被處理。");
+    if (!store.advancePending(id, sealer.seal(verifier, `pkce:${id}`), granted)) return errorPage(res, 409, "授權請求已被處理。");
+    log.info("consent approved", { client_id: p.client_id, scope: granted });
     const up = new URL(u.upstreamAuthorize);
     up.search = new URLSearchParams({
       response_type: "code",
@@ -554,11 +585,12 @@ export function createOAuthRouter({ cfg, store, op, log }: OAuthDeps): Router {
         store.revokeFamily(row.family_id);
         return oauthError(res, 400, "invalid_grant", "upstream authorization expired; re-authorize");
       }
-      let scope = row.scope;
+      // A refresh may narrow the scope but never widen it; write is dropped if the server disabled it.
+      let scope = canonicalScope(row.scope.split(" ").filter((x) => supportedScopes(cfg).includes(x)));
       if (typeof b.scope === "string" && b.scope) {
         const requested = b.scope.split(" ").filter(Boolean);
-        if (!requested.every((s) => row.scope.split(" ").includes(s))) return oauthError(res, 400, "invalid_scope");
-        scope = requested.join(" ");
+        if (!requested.every((x) => hasScope(scope, x))) return oauthError(res, 400, "invalid_scope");
+        scope = canonicalScope(requested);
       }
       if (typeof b.resource === "string" && normalizeResource(b.resource) !== normalizeResource(row.resource)) {
         return oauthError(res, 400, "invalid_target");

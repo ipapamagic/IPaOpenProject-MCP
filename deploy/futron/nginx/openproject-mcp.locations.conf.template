@@ -1,5 +1,6 @@
 # Rendered by deploy.sh into /etc/nginx/snippets/openproject-mcp.locations.conf and
-# included from the existing OpenProject server block. Only the configured independent
+# included from the existing OpenProject server block. The MCP endpoint allows 8m request
+# bodies (base64 attachment uploads, MAX_ATTACHMENT_BYTES default 5 MiB); everything else 1m. Only the configured independent
 # IPa MCP/OAuth prefixes are routed here; OpenProject's native /mcp, "/", "/login"
 # and "/oauth/*" continue to reach OpenProject.
 
@@ -10,16 +11,19 @@ location = ${AUTH_PATH} {
 location ^~ ${AUTH_PATH}/ {
     proxy_pass http://${MCP_UPSTREAM};
     include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+    client_max_body_size 1m;
 }
 
 location = ${MCP_PATH} {
     proxy_pass http://${MCP_UPSTREAM};
     include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+    client_max_body_size 8m;
 }
 
 location ^~ ${MCP_PATH}/ {
     proxy_pass http://${MCP_UPSTREAM};
     include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+    client_max_body_size 8m;
     proxy_buffering off;
 }
 
@@ -27,16 +31,20 @@ location ^~ ${MCP_PATH}/ {
 location = /.well-known/oauth-protected-resource${MCP_PATH} {
     proxy_pass http://${MCP_UPSTREAM};
     include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+    client_max_body_size 1m;
 }
 location = /.well-known/oauth-protected-resource${MCP_PATH}/ {
     proxy_pass http://${MCP_UPSTREAM};
     include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+    client_max_body_size 1m;
 }
 location = /.well-known/oauth-authorization-server${AUTH_PATH} {
     proxy_pass http://${MCP_UPSTREAM};
     include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+    client_max_body_size 1m;
 }
 location = /.well-known/openid-configuration${AUTH_PATH} {
     proxy_pass http://${MCP_UPSTREAM};
     include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
+    client_max_body_size 1m;
 }

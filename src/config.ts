@@ -38,6 +38,14 @@ export interface Config {
   /** Optional allowlist of redirect URI prefixes for dynamically registered clients. Empty = https or loopback allowed. */
   redirectUriAllowlist: string[];
   trustProxy: string | boolean | number;
+  /** Offer the openproject:write scope and register mutation tools for tokens holding it. */
+  enableWriteTools: boolean;
+  /** Register irreversible delete/remove tools (still require openproject:write + explicit confirm). */
+  enableDestructiveTools: boolean;
+  /** Maximum decoded size of one uploaded attachment, in bytes. */
+  maxAttachmentBytes: number;
+  /** Per-user mutation budget per minute (in-memory, per process). */
+  writeRateLimitPerMinute: number;
   logLevel: "debug" | "info" | "warn" | "error";
 }
 
@@ -136,6 +144,10 @@ export function loadConfig(env: Env = process.env): Config {
   else if (trustProxy === "true") trustProxy = true;
   else if (trustProxy === "false") trustProxy = false;
 
+  const maxAttachmentBytes = intEnv(env, "MAX_ATTACHMENT_BYTES", 5 * 1024 * 1024, 1024);
+  // The container has a small memory budget and the payload is held in memory (base64 + decoded).
+  if (maxAttachmentBytes > 25 * 1024 * 1024) throw new ConfigError("MAX_ATTACHMENT_BYTES must be <= 26214400 (25 MiB)");
+
   const logLevel = (env.LOG_LEVEL ?? "info") as Config["logLevel"];
   if (!["debug", "info", "warn", "error"].includes(logLevel)) throw new ConfigError("LOG_LEVEL invalid");
 
@@ -162,6 +174,10 @@ export function loadConfig(env: Env = process.env): Config {
     allowDynamicClientRegistration: boolEnv(env, "ALLOW_DYNAMIC_CLIENT_REGISTRATION", true),
     redirectUriAllowlist: list(env, "REDIRECT_URI_ALLOWLIST"),
     trustProxy,
+    enableWriteTools: boolEnv(env, "ENABLE_WRITE_TOOLS", true),
+    enableDestructiveTools: boolEnv(env, "ENABLE_DESTRUCTIVE_TOOLS", false),
+    maxAttachmentBytes,
+    writeRateLimitPerMinute: intEnv(env, "WRITE_RATE_LIMIT_PER_MINUTE", 60, 1),
     logLevel,
   };
 }
@@ -183,6 +199,11 @@ export function urls(cfg: Config) {
     upstreamRevoke: cfg.openprojectApiBaseUrl + "/oauth/revoke",
     upstreamApi: cfg.openprojectApiBaseUrl + "/api/v3",
   };
+}
+
+/** Upper bound for an MCP JSON request body: a base64 attachment plus envelope. */
+export function mcpBodyLimitBytes(cfg: Config): number {
+  return Math.ceil(cfg.maxAttachmentBytes / 3) * 4 + 256 * 1024;
 }
 
 export function upstreamConfigured(cfg: Config): boolean {
