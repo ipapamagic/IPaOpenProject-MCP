@@ -20,7 +20,6 @@ location ^~ ${MCP_PATH}/ {
     proxy_pass http://${MCP_UPSTREAM};
     include /etc/nginx/snippets/openproject-mcp.proxy-params.conf;
     proxy_buffering off;
-    proxy_read_timeout 300s;
 }
 
 # RFC 9728 / RFC 8414 path-insertion discovery documents (exact matches only).
