@@ -49,12 +49,17 @@ MCP client ──Bearer opmcp_at_…──▶ nginx ─/custom-mcp/────�
   A refresh can narrow but never widen a grant. `ENABLE_WRITE_TOOLS=false` removes the write scope from
   metadata, rejects it at `/authorize`, ignores a forged consent checkbox, and hides write tools even for
   previously issued write tokens.
-- **Full API v3 coverage** comes from dedicated tools for the common workflows plus two generic tools
-  (`openproject_api_get`, `openproject_api_write`) for every other API v3 endpoint — still with the user's
-  own token and under the path policy below.
-- **Never offered:** deleting whole projects, users or groups; user/group/OAuth/backup administration unless
-  `ENABLE_ADMIN_API_PATHS=true` (and then only with an exact confirm phrase and the user's own admin rights);
-  binary file downloads; multipart uploads other than `upload_work_package_attachment`.
+- **Project / work package operations** come from dedicated tools for the common workflows plus, when
+  `ENABLE_GENERIC_API_TOOLS=true` (default **off**), two generic tools: `openproject_api_get` (any API v3 GET)
+  and `openproject_api_write` (an **explicit allowlist** of project/work-package endpoints; everything else is
+  refused) — still with the user's own token.
+- **Two-phase confirmation for high-impact writes** (server-issued `confirm_token`, see below). There is no
+  fixed or derivable confirm phrase any more.
+- **Never offered:** deleting whole projects, users or groups; any administration or global resource (users,
+  groups, placeholder users, roles, custom fields, storages, project storages, working/non-working days,
+  backups, OAuth apps, configuration, statuses/types/priorities); binary file downloads; multipart uploads
+  other than `upload_work_package_attachment`. `ENABLE_ADMIN_API_PATHS` was removed (setting it to `true` now
+  fails startup).
 
 ## Tools
 
@@ -95,12 +100,44 @@ MCP client ──Bearer opmcp_at_…──▶ nginx ─/custom-mcp/────�
 | `list_time_entry_activities` | `POST /time_entries/form` (validation only) | |
 | `create_time_entry` / `update_time_entry` | `POST /time_entries` / `PATCH /time_entries/{id}` | update: **`expectedUpdatedAt` precondition** |
 | `create_version` / `update_version` | `POST /versions` / `PATCH /versions/{id}` | update: `expectedUpdatedAt`; sharing ≠ `system` |
-| `add_project_member` / `update_project_member_roles` | `POST /memberships` / `PATCH /memberships/{id}` | project memberships only; update: `expectedUpdatedAt` |
-| `create_project` / `update_project` | `POST /projects` / `PATCH /projects/{id}` | update: `expectedUpdatedAt`; archive/delete not offered here |
+| `add_project_member` / `update_project_member_roles` | `POST /memberships` / `PATCH /memberships/{id}` | **two-phase**; project memberships only; update: `expectedUpdatedAt` |
+| `create_project` / `update_project` | `POST /projects` / `PATCH /projects/{id}` | **two-phase**; update: `expectedUpdatedAt`; archive/delete not offered here |
 | `set_notification_read` | `POST /notifications/{id}/read_ian` / `unread_ian` | own notifications, reversible |
-| `openproject_api_write` | `POST` / `PATCH` (and `DELETE` when deletes are enabled) on any API v3 path | generic escape hatch; see policy below |
+| `openproject_api_write` | allowlisted `POST` / `PATCH` (and `DELETE` when deletes are enabled) | only with `ENABLE_GENERIC_API_TOOLS=true`; see policy below |
 
-### Generic API v3 tools (`ENABLE_GENERIC_API_TOOLS`, default on)
+### Two-phase confirmation (`confirm_token`)
+
+High-impact changes never execute on the first call:
+
+1. **Phase 1** — call the tool **without** `confirm_token`. The server validates the request, runs the same
+   read-only precondition checks as execution (e.g. `expectedUpdatedAt`, `lockVersion`, "project membership,
+   not global", "not your own membership"), performs **no** upstream mutation, and returns
+   `status: "confirmation_required"`, the exact upstream `request` (method, path, body), a human `summary`,
+   and a server-issued `confirm_token` (`opmcp_ct_…`, 256-bit random).
+2. **Phase 2** — repeat the call with **identical** arguments plus that `confirm_token`. The server re-runs the
+   checks, then executes only if the token was issued to the **same authenticated OpenProject user**, for the
+   **same tool, HTTP method, normalized API path and canonical body hash** (tool arguments + upstream body +
+   `notify`), is not expired (`CONFIRM_TOKEN_TTL_SECONDS`, default 300, 30–1800) and has **not been used**.
+
+Tokens are single use: a presented token is spent on every attempt, matching or not. Refusals are generic
+("invalid, expired, already used, or issued for a different request") and never reveal the expected binding or
+a substitute value. Only a SHA-256 of each token is held, in process memory (a restart invalidates outstanding
+tokens); tokens are never logged. Audit lines record phase 1 as `outcome: "preview"`.
+
+Two-phase tools: `create_project`, `update_project`, `add_project_member`, `update_project_member_roles`, every
+destructive tool, and the generic tool's high-impact targets (project create/update/archive, **project copy**,
+memberships, bulk notification marking, every `DELETE`). Low-impact project/work-package changes (work
+packages, comments, watchers, relations, attachments, time entries, versions, news, queries, own single
+notifications) execute directly; the MCP client's own tool-approval UI is their only confirmation.
+
+**What this does and does not guarantee.** The token proves that a preview of *exactly this* request was
+produced by the server shortly before, for this user, and it makes invented, guessed, replayed or
+"retargeted" confirmations useless (a prompt-injected instruction cannot carry a valid token for a different
+request). It is **not** proof that a human approved: an MCP client that auto-approves tool calls can still run
+both phases. Keep the client's per-call approval on for this server's write tools and read the phase-1 summary
+before approving phase 2.
+
+### Generic API v3 tools (`ENABLE_GENERIC_API_TOOLS`, default **off**)
 
 - Paths are confined to `/api/v3`: 1–8 segments of `[A-Za-z0-9_.-]`, no `.`/`..`, no query string, fragment,
   host, scheme, backslash or percent-encoding (query parameters go in `query`). Unknown arguments are rejected.
@@ -109,20 +146,28 @@ MCP client ──Bearer opmcp_at_…──▶ nginx ─/custom-mcp/────�
 - `openproject_api_write` requires `openproject:write`. Mutations accept no query parameters except `notify`
   (so filter-driven bulk endpoints cannot be steered), bodies ≤ 256 KiB, work package `PATCH` must carry
   `lockVersion`.
-- **Confirm phrase** `confirm = "<METHOD> /api/v3<path>"` (exact) is required for high-impact targets:
-  creating/updating/archiving projects (`/projects`, `/projects/{id}`, also `workspaces`/`programs`/`portfolios`),
-  `/memberships…`, bulk notification marking (`/notifications/read_ian`), admin paths, and every `DELETE`.
-- `DELETE` only exists when `ENABLE_DESTRUCTIVE_TOOLS=true`, only on a single resource (last segment numeric),
-  never on whole projects/users/groups, never on memberships (use `remove_project_member`).
-- Admin collections (`users`, `groups`, `placeholder_users`, `backups`, `oauth_applications`,
-  `oauth_client_credentials`) are refused unless `ENABLE_ADMIN_API_PATHS=true` (default **off**).
+- **Default deny.** Only these (method, path shape) pairs are executed (`GENERIC_WRITE_ALLOWLIST` in
+  `src/api-tools.ts`; `{id}` numeric, `{ref}` project id/identifier); anything else is refused before any
+  upstream call:
+
+  | impact | allowed |
+  | --- | --- |
+  | low (direct) | `POST work_packages[/form]`, `POST projects/{ref}/work_packages[/form]`, `PATCH work_packages/{id}` (lockVersion), `POST work_packages/{id}/form\|activities\|watchers\|relations\|file_links`, `PATCH activities/{id}`, `PATCH relations/{id}`, `POST time_entries[/form]`, `PATCH time_entries/{id}`, `POST time_entries/{id}/form`, `POST versions[/form]`, `PATCH versions/{id}`, `POST versions/{id}/form` (never `sharing: system`), `POST news`, `PATCH news/{id}`, `POST queries[/form]`, `PATCH queries/{id}[/star\|/unstar]`, `POST notifications/{id}/read_ian\|unread_ian`, `POST projects/form`, `POST projects/{ref}/form`, `POST projects/{ref}/copy/form` |
+  | high (two-phase) | `POST projects`, `PATCH projects/{ref}` (incl. archive), `POST projects/{ref}/copy`, `POST memberships` (body must link a project), `PATCH memberships/{id}` (re-read: project memberships only), `POST notifications/read_ian\|unread_ian` (bulk) |
+  | high, only with `ENABLE_DESTRUCTIVE_TOOLS=true` | `DELETE work_packages/{id}`, `relations/{id}`, `time_entries/{id}`, `versions/{id}`, `attachments/{id}`, `news/{id}`, `queries/{id}`, `work_packages/{id}/watchers/{id}`, `file_links/{id}` |
+
+- Never writable through MCP: `users`, `groups`, `placeholder_users`, `roles`, `custom_fields`,
+  `custom_options`, `storages` (incl. OAuth credentials), `project_storages`, `days` / `working_days`,
+  `backups`, `oauth_*`, `configuration`, `statuses` / `types` / `priorities` / `principals`,
+  `workspaces` / `programs` / `portfolios`, and `DELETE` of projects or memberships. Adding any of these
+  would need a separate, explicitly designed admin feature.
 - Audited like every mutation: `target = {method, path}`, `fields` = body keys / `_links.*` names only.
 
 ### Irreversible (only with `ENABLE_DESTRUCTIVE_TOOLS=true`, default **off**)
 
 `delete_work_package` (`lockVersion` re-checked), `delete_attachment`, `delete_time_entry`, `delete_version`,
-`remove_project_member` (never your own, never global memberships). Each also needs an exact `confirm` phrase,
-e.g. `"delete work package #123"`, and `expectedUpdatedAt` where the resource has no `lockVersion`.
+`remove_project_member` (never your own, never global memberships). Each is **two-phase** (`confirm_token`)
+and needs `expectedUpdatedAt` where the resource has no `lockVersion`.
 
 ### Mutation safety
 
@@ -141,7 +186,7 @@ e.g. `"delete work package #123"`, and `expectedUpdatedAt` where the resource ha
   steered elsewhere. Attachment download URLs (pre-signed with remote storage) are never returned.
 - **Rate limit:** `WRITE_RATE_LIMIT_PER_MINUTE` mutations per user (default 60).
 - **Audit log:** one JSON line per mutation, `msg: "audit"`, with `tool`, `user_id`, `client_id`, `target` ids,
-  changed field **names**, `outcome` (`ok` / `conflict` / `rejected` / `error` / `auth_error` / `rate_limited`),
+  changed field **names**, `outcome` (`ok` / `preview` / `conflict` / `rejected` / `error` / `auth_error` / `rate_limited`),
   upstream `status` and `error_id`, and duration. Never values, comments, descriptions, file content or tokens
   (asserted in tests).
 
@@ -167,7 +212,7 @@ Without `OPENPROJECT_OAUTH_CLIENT_ID/SECRET` the service runs (health OK, readin
 `temporarily_unavailable`).
 
 Write-related settings: `ENABLE_WRITE_TOOLS` (default `true`), `ENABLE_DESTRUCTIVE_TOOLS` (default `false`),
-`ENABLE_GENERIC_API_TOOLS` (default `true`), `ENABLE_ADMIN_API_PATHS` (default `false`),
+`ENABLE_GENERIC_API_TOOLS` (default `false`), `CONFIRM_TOKEN_TTL_SECONDS` (default 300, 30–1800),
 `MAX_ATTACHMENT_BYTES` (default 5242880, ≤ 25 MiB; the MCP JSON body limit follows it), and
 `WRITE_RATE_LIMIT_PER_MINUTE` (default 60).
 

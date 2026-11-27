@@ -4,18 +4,21 @@ import { z } from "zod";
 import type { Config } from "./config.js";
 import { type Hal, type Runner, ToolInputError } from "./hal.js";
 import type { ApiMethod, OpenProjectClient } from "./openproject.js";
-import type { WriteDeps } from "./write-tools.js";
+import { confirmTokenArg, type makeTwoPhase, type Mutate, type WriteDeps } from "./write-tools.js";
+
+type TwoPhase = ReturnType<typeof makeTwoPhase>;
 
 /**
  * Generic OpenProject API v3 tools: the escape hatch for everything the dedicated tools do not cover
  * (custom fields, project archive, news, queries, file links, ...). Policy:
  * - Always the connected user's own OpenProject token; OpenProject's permission checks stay the authority.
  * - Paths are confined to /api/v3 (strict segment charset: no traversal, no query/fragment, no scheme/host).
- * - openproject_api_get (read scope) only ever issues GET. openproject_api_write (write scope) issues
- *   POST/PATCH, and DELETE only when ENABLE_DESTRUCTIVE_TOOLS is on.
- * - Broad-impact targets need `confirm` = "<METHOD> /api/v3<path>": every DELETE, project create/update
- *   (incl. archive), memberships, bulk notification marking, and (only with ENABLE_ADMIN_API_PATHS)
- *   user/group administration. Deleting whole projects/users/groups is never offered (use OpenProject's UI).
+ * - openproject_api_get (read scope) only ever issues GET. openproject_api_write (write scope) is
+ *   default-deny: only (method, path-shape) pairs on GENERIC_WRITE_ALLOWLIST are executed — project and work
+ *   package level resources. Administration/global resources are never writable. DELETE entries exist only
+ *   when ENABLE_DESTRUCTIVE_TOOLS is on, and never for projects, users or memberships.
+ * - High-impact entries (project create/update/archive/copy, memberships, bulk notification marking, every
+ *   DELETE) are two-phase: preview + server-issued single-use confirm_token, then an identical repeat call.
  * - Mutations accept no query parameters except `notify`, so filter-driven bulk endpoints cannot be steered.
  * - Work package PATCH must carry lockVersion (optimistic locking).
  * - Responses are size-capped and signed download URLs are stripped.
@@ -31,10 +34,6 @@ const MAX_RESULT_CHARS = 200_000;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001F\u007F]/;
 
-/** User/group/system administration collections. */
-const ADMIN = new Set(["users", "groups", "placeholder_users", "backups", "oauth_applications", "oauth_client_credentials"]);
-/** Collections whose top-level resource is a whole project-like container. */
-const PROJECT_LIKE = new Set(["projects", "workspaces", "programs", "portfolios"]);
 
 /** Normalizes a caller path to the part below /api/v3 (leading slash, no trailing slash) or throws. */
 export function normalizeApiPath(input: string): { path: string; segments: string[] } {
@@ -123,69 +122,172 @@ export function registerGenericReadTool(server: McpServer, deps: { op: OpenProje
   );
 }
 
-export interface WritePolicyDecision {
-  /** Phrase the caller must pass as `confirm`, or null when none is needed. */
-  confirm: string | null;
+// ---------------------------------------------------------------------------------------------
+// Generic write policy: explicit allowlist, default deny.
+// ---------------------------------------------------------------------------------------------
+
+export type WriteMethod = "POST" | "PATCH" | "DELETE";
+export type Impact = "low" | "high";
+
+/** Segment matchers: a literal, ":id" (numeric id) or ":ref" (project id or identifier). */
+const ID = /^\d{1,12}$/;
+const REF = /^(\d{1,12}|[a-z][a-z0-9_-]{0,99})$/;
+const RESERVED_REF = new Set(["form", "copy", "schema", "schemas", "available_parent_projects"]);
+
+interface Rule {
+  method: WriteMethod;
+  pattern: string;
+  impact: Impact;
+  /** Synchronous body checks (throw ToolInputError). */
+  check?: (body: Hal | undefined, segs: string[]) => void;
+  /** Needs a read-only upstream precondition check (see registerGenericWriteTool). */
+  precondition?: "projectMembership";
+  /** Human description for previews and docs. */
+  what: string;
 }
 
-/** Path/method policy for generic mutations. Throws ToolInputError when refused. Exported for tests. */
-export function writePolicy(cfg: Config, method: "POST" | "PATCH" | "DELETE", path: string, segments: string[], body: Hal | undefined): WritePolicyDecision {
-  const head = segments[0]!;
-  const phrase = `${method} /api/v3${path}`;
-  const isAdmin = ADMIN.has(head);
-  if (isAdmin && !cfg.enableAdminApiPaths) {
-    throw new ToolInputError(`Refused: /api/v3/${head} is user/system administration, which this MCP server does not allow (ENABLE_ADMIN_API_PATHS is off).`);
+const hasLock = (body: Hal | undefined) => {
+  if (!Number.isInteger(body?.lockVersion)) throw new ToolInputError("PATCH of a work package must include its current lockVersion in the body (from get_work_package).");
+};
+const noSystemSharing = (body: Hal | undefined) => {
+  if (body?.sharing === "system") throw new ToolInputError("Refused: system-wide version sharing is global administration and not offered via MCP.");
+};
+const projectMembershipBody = (body: Hal | undefined) => {
+  const href = body?._links?.project?.href;
+  if (typeof href !== "string" || !/^\/api\/v3\/projects\/(\d{1,12}|[a-z][a-z0-9_-]{0,99})$/.test(href)) {
+    throw new ToolInputError("Refused: a membership must name its project (_links.project.href = /api/v3/projects/<id>); global memberships are administration.");
   }
+};
+
+/**
+ * Every API v3 mutation the generic tool can perform. Anything not matched here is refused before any
+ * upstream call. Administration and global resources (users, groups, placeholder_users, roles, storages,
+ * project_storages, custom_fields, days, working_days, backups, oauth_*, configuration, ...) are deliberately absent.
+ * `high` entries need a server-issued confirm_token (two-phase); DELETE entries exist only with
+ * ENABLE_DESTRUCTIVE_TOOLS and are always `high`.
+ */
+export const GENERIC_WRITE_ALLOWLIST: readonly Rule[] = [
+  // ---- work packages ----
+  { method: "POST", pattern: "work_packages", impact: "low", what: "create a work package" },
+  { method: "POST", pattern: "work_packages/form", impact: "low", what: "validate a new work package (nothing saved)" },
+  { method: "POST", pattern: "projects/:ref/work_packages", impact: "low", what: "create a work package in a project" },
+  { method: "POST", pattern: "projects/:ref/work_packages/form", impact: "low", what: "validate a new work package (nothing saved)" },
+  { method: "PATCH", pattern: "work_packages/:id", impact: "low", check: hasLock, what: "update a work package" },
+  { method: "POST", pattern: "work_packages/:id/form", impact: "low", what: "validate a work package change (nothing saved)" },
+  { method: "POST", pattern: "work_packages/:id/activities", impact: "low", what: "comment on a work package" },
+  { method: "PATCH", pattern: "activities/:id", impact: "low", what: "edit a comment" },
+  { method: "POST", pattern: "work_packages/:id/watchers", impact: "low", what: "add a watcher" },
+  { method: "POST", pattern: "work_packages/:id/relations", impact: "low", what: "relate work packages" },
+  { method: "PATCH", pattern: "relations/:id", impact: "low", what: "update a relation" },
+  { method: "POST", pattern: "work_packages/:id/file_links", impact: "low", what: "link files to a work package" },
+  // ---- time entries / versions / news / queries (project level) ----
+  { method: "POST", pattern: "time_entries", impact: "low", what: "log time" },
+  { method: "POST", pattern: "time_entries/form", impact: "low", what: "validate a time entry (nothing saved)" },
+  { method: "PATCH", pattern: "time_entries/:id", impact: "low", what: "update a time entry" },
+  { method: "POST", pattern: "time_entries/:id/form", impact: "low", what: "validate a time entry change (nothing saved)" },
+  { method: "POST", pattern: "versions", impact: "low", check: noSystemSharing, what: "create a version" },
+  { method: "POST", pattern: "versions/form", impact: "low", check: noSystemSharing, what: "validate a version (nothing saved)" },
+  { method: "PATCH", pattern: "versions/:id", impact: "low", check: noSystemSharing, what: "update a version" },
+  { method: "POST", pattern: "versions/:id/form", impact: "low", check: noSystemSharing, what: "validate a version change (nothing saved)" },
+  { method: "POST", pattern: "news", impact: "low", what: "publish project news" },
+  { method: "PATCH", pattern: "news/:id", impact: "low", what: "edit project news" },
+  { method: "POST", pattern: "queries", impact: "low", what: "save a work package query" },
+  { method: "POST", pattern: "queries/form", impact: "low", what: "validate a query (nothing saved)" },
+  { method: "PATCH", pattern: "queries/:id", impact: "low", what: "update a saved query" },
+  { method: "PATCH", pattern: "queries/:id/star", impact: "low", what: "star a query" },
+  { method: "PATCH", pattern: "queries/:id/unstar", impact: "low", what: "unstar a query" },
+  // ---- own notifications ----
+  { method: "POST", pattern: "notifications/:id/read_ian", impact: "low", what: "mark a notification read" },
+  { method: "POST", pattern: "notifications/:id/unread_ian", impact: "low", what: "mark a notification unread" },
+  { method: "POST", pattern: "notifications/read_ian", impact: "high", what: "mark ALL your notifications read" },
+  { method: "POST", pattern: "notifications/unread_ian", impact: "high", what: "mark ALL your notifications unread" },
+  // ---- projects (validation forms are harmless; real changes are high impact) ----
+  { method: "POST", pattern: "projects/form", impact: "low", what: "validate a new project (nothing saved)" },
+  { method: "POST", pattern: "projects/:ref/form", impact: "low", what: "validate a project change (nothing saved)" },
+  { method: "POST", pattern: "projects/:ref/copy/form", impact: "low", what: "validate a project copy (nothing saved)" },
+  { method: "POST", pattern: "projects", impact: "high", what: "create a project" },
+  { method: "PATCH", pattern: "projects/:ref", impact: "high", what: "update/archive a project" },
+  { method: "POST", pattern: "projects/:ref/copy", impact: "high", what: "copy a whole project" },
+  // ---- project memberships ----
+  { method: "POST", pattern: "memberships", impact: "high", check: projectMembershipBody, what: "add a project member" },
+  { method: "PATCH", pattern: "memberships/:id", impact: "high", precondition: "projectMembership", what: "change a project member's roles" },
+  // ---- deletes (only with ENABLE_DESTRUCTIVE_TOOLS; never projects, users, memberships or global resources) ----
+  { method: "DELETE", pattern: "work_packages/:id", impact: "high", what: "delete a work package" },
+  { method: "DELETE", pattern: "relations/:id", impact: "high", what: "delete a relation" },
+  { method: "DELETE", pattern: "time_entries/:id", impact: "high", what: "delete a time entry" },
+  { method: "DELETE", pattern: "versions/:id", impact: "high", what: "delete a version" },
+  { method: "DELETE", pattern: "attachments/:id", impact: "high", what: "delete an attachment" },
+  { method: "DELETE", pattern: "news/:id", impact: "high", what: "delete project news" },
+  { method: "DELETE", pattern: "queries/:id", impact: "high", what: "delete a saved query" },
+  { method: "DELETE", pattern: "work_packages/:id/watchers/:id", impact: "high", what: "remove a watcher" },
+  { method: "DELETE", pattern: "file_links/:id", impact: "high", what: "delete a file link" },
+];
+
+function matches(pattern: string, segs: string[]): boolean {
+  const pat = pattern.split("/");
+  if (pat.length !== segs.length) return false;
+  return pat.every((p, i) => {
+    const s = segs[i]!;
+    if (p === ":id") return ID.test(s);
+    if (p === ":ref") return REF.test(s) && !RESERVED_REF.has(s);
+    return p === s;
+  });
+}
+
+export interface WritePolicyDecision {
+  impact: Impact;
+  rule: Rule;
+}
+
+/** Allowlist decision for a generic mutation. Throws ToolInputError when refused. Exported for tests. */
+export function writePolicy(cfg: Config, method: WriteMethod, path: string, segments: string[], body: Hal | undefined): WritePolicyDecision {
   if (method === "DELETE") {
     if (!cfg.enableDestructiveTools) throw new ToolInputError("Refused: deletes are disabled on this MCP server (ENABLE_DESTRUCTIVE_TOOLS is off).");
     if (body !== undefined) throw new ToolInputError("DELETE takes no body.");
-    if (!/^\d+$/.test(segments.at(-1)!)) throw new ToolInputError("DELETE must target one resource by numeric id (collections cannot be deleted).");
-    if ((PROJECT_LIKE.has(head) || isAdmin) && segments.length === 2) {
-      throw new ToolInputError(`Refused: deleting a whole ${head.replace(/s$/, "")} is not offered via MCP; use OpenProject's UI.`);
-    }
-    if (head === "memberships") throw new ToolInputError("Use remove_project_member to remove memberships (it protects your own and global memberships).");
-    return { confirm: phrase };
   }
-  if (head === "work_packages" && segments.length === 2 && method === "PATCH" && !Number.isInteger(body?.lockVersion)) {
-    throw new ToolInputError("PATCH of a work package must include its current lockVersion in the body (from get_work_package).");
+  const rule = GENERIC_WRITE_ALLOWLIST.find((r) => r.method === method && matches(r.pattern, segments));
+  if (!rule) {
+    throw new ToolInputError(
+      `Refused: ${method} /api/v3${path} is not on this MCP server's write allowlist (project and work package endpoints only; ` +
+        "administration and global resources are never writable here). Use a dedicated tool or OpenProject's UI.",
+    );
   }
-  const broad =
-    isAdmin ||
-    (PROJECT_LIKE.has(head) && segments.length <= 2) ||
-    head === "memberships" ||
-    (head === "notifications" && segments.length === 2 && !/^\d+$/.test(segments[1]!));
-  return { confirm: broad ? phrase : null };
+  rule.check?.(body, segments);
+  return { impact: method === "DELETE" ? "high" : rule.impact, rule };
 }
 
 /** Generic mutation tool (registered only for write-scoped tokens). */
-export function registerGenericWriteTool(server: McpServer, d: WriteDeps, mutate: (tool: string, target: Record<string, unknown>, fields: string[], fn: () => Promise<unknown>) => Promise<CallToolResult>): void {
+export function registerGenericWriteTool(server: McpServer, d: WriteDeps, mutate: Mutate, twoPhase: TwoPhase): void {
   const { op, ctx, cfg } = d;
   server.registerTool(
     GENERIC_WRITE_TOOL,
     {
-      title: "OpenProject API v3 write",
+      title: "OpenProject API v3 write (allowlisted)",
       description:
-        "Perform an OpenProject API v3 change as you, for operations without a dedicated tool (prefer the dedicated tools when one exists). " +
+        "Perform an allowlisted OpenProject API v3 change as you, for project / work package operations without a dedicated tool " +
+        "(prefer the dedicated tools). Allowed: work packages (+form, activities, watchers, relations, file_links), activities, relations, " +
+        "time_entries, versions, news, queries, own notifications, projects (create, update/archive, copy), project memberships" +
+        (cfg.enableDestructiveTools ? ", and DELETE of single work packages/relations/time entries/versions/attachments/news/queries/watchers/file links" : "") +
+        ". Everything else (users, groups, roles, custom fields, storages, working days, settings, ...) is refused. " +
         "method POST or PATCH" +
-        (cfg.enableDestructiveTools ? " or DELETE (single resource by id only)" : "") +
+        (cfg.enableDestructiveTools ? " or DELETE" : "") +
         "; body is the HAL JSON payload OpenProject documents for that endpoint. OpenProject enforces your permissions. " +
-        'High-impact targets need confirm = "<METHOD> /api/v3<path>" exactly: ' +
-        (cfg.enableDestructiveTools ? "every DELETE, " : "") +
-        "creating/updating/archiving projects, memberships, bulk notification marking" +
-        (cfg.enableAdminApiPaths ? ", user/group administration" : "") +
-        ". Work package PATCH needs lockVersion. POST to a .../form endpoint validates without saving.",
+        "High-impact targets (projects, project copy, memberships, bulk notification marking" +
+        (cfg.enableDestructiveTools ? ", every DELETE" : "") +
+        ") are two-phase: the first call (no confirm_token) only previews and returns a server-issued confirm_token; repeat the identical call " +
+        "with it only after the user approves. Work package PATCH needs lockVersion. POST to a .../form endpoint validates without saving.",
       inputSchema: z
         .object({
           method: z.enum(cfg.enableDestructiveTools ? ["POST", "PATCH", "DELETE"] : ["POST", "PATCH"]),
           path: z.string().min(1).max(300).describe("API path, e.g. /api/v3/projects/demo/work_packages"),
           body: z.record(z.string(), z.unknown()).optional().describe("JSON request body (HAL)"),
           notify: z.boolean().optional().describe("Sets ?notify= for endpoints that send notifications"),
-          confirm: z.string().max(400).optional().describe('Required for high-impact targets: exactly "<METHOD> /api/v3<path>"'),
+          confirm_token: confirmTokenArg,
         })
         .strict(),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    (a: { method: "POST" | "PATCH" | "DELETE"; path: string; body?: Hal; notify?: boolean; confirm?: string }): Promise<CallToolResult> => {
+    (a: { method: WriteMethod; path: string; body?: Hal; notify?: boolean; confirm_token?: string }): Promise<CallToolResult> => {
       let norm: { path: string; segments: string[] } | null = null;
       try {
         norm = normalizeApiPath(a.path);
@@ -194,16 +296,55 @@ export function registerGenericWriteTool(server: McpServer, d: WriteDeps, mutate
       }
       const target = { method: a.method, path: norm ? "/api/v3" + norm.path : "(invalid)" };
       const fields = [...Object.keys(a.body ?? {}).filter((k) => k !== "_links"), ...Object.keys(a.body?._links ?? {}).map((k) => `_links.${k}`)];
-      return mutate(GENERIC_WRITE_TOOL, target, fields, async () => {
+      const query = a.notify === undefined ? undefined : { notify: a.notify ? "true" : "false" };
+
+      // Everything that is decidable without the network, shared by both execution modes.
+      const decide = () => {
         const { path, segments } = norm ?? normalizeApiPath(a.path);
         if (a.body !== undefined && Buffer.byteLength(JSON.stringify(a.body)) > MAX_BODY_BYTES) {
           throw new ToolInputError(`body exceeds ${MAX_BODY_BYTES} bytes`);
         }
-        const { confirm } = writePolicy(cfg, a.method, path, segments, a.body);
-        if (confirm && a.confirm !== confirm) throw new ToolInputError(`Refused: this is a high-impact change; set confirm to exactly "${confirm}" to proceed.`);
-        const query = a.notify === undefined ? undefined : { notify: a.notify ? "true" : "false" };
-        const out = await op.request(ctx.userId, { method: a.method, path, query, json: a.method === "DELETE" ? undefined : (a.body ?? {}) });
-        return result(a.method, path, out);
+        return { path, ...writePolicy(cfg, a.method, path, segments, a.body) };
+      };
+      const send = async (path: string) =>
+        result(a.method, path, await op.request(ctx.userId, { method: a.method, path, query, json: a.method === "DELETE" ? undefined : (a.body ?? {}) }));
+
+      let decision: ReturnType<typeof decide> | null = null;
+      try {
+        decision = decide();
+      } catch {
+        /* rethrown (and audited) below */
+      }
+      if (!decision || decision.impact === "low") {
+        if (a.confirm_token !== undefined && decision) {
+          // Not a two-phase target: refuse rather than silently ignore a token (keeps behaviour unambiguous).
+          return mutate(GENERIC_WRITE_TOOL, target, fields, async () => {
+            throw new ToolInputError("confirm_token is only used for high-impact targets; call again without it.");
+          });
+        }
+        return mutate(GENERIC_WRITE_TOOL, target, fields, async () => {
+          const { path } = decide();
+          return send(path);
+        });
+      }
+      const dec = decision;
+      return twoPhase(GENERIC_WRITE_TOOL, target, fields, { ...a, path: "/api/v3" + dec.path }, async () => {
+        const details: Record<string, unknown> = {};
+        if (dec.rule.precondition === "projectMembership") {
+          const id = dec.path.split("/").pop()!;
+          const m = (await op.get(ctx.userId, `/memberships/${id}`)) as Hal;
+          if (!m?._links?.project?.href) throw new ToolInputError("Refused: global (non-project) memberships are system administration and not supported.");
+          details.project = m._links.project.title ?? m._links.project.href;
+          details.principal = m._links?.principal?.title ?? m._links?.principal?.href ?? null;
+        }
+        return {
+          method: a.method,
+          path: dec.path,
+          body: a.method === "DELETE" ? undefined : { body: a.body ?? {}, query: query ?? null },
+          summary: `${dec.rule.what}: ${a.method} /api/v3${dec.path}${query ? ` (notify=${query.notify})` : ""}.`,
+          ...(Object.keys(details).length ? { details } : {}),
+          execute: () => send(dec.path),
+        };
       });
     },
   );

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
-import { freshWps, Harness, MEMBER_UPDATED, PUBLIC, READ_TOOLS, TE_UPDATED, WRITE_TOOLS, DESTRUCTIVE_TOOLS } from "./harness.js";
+import { freshWps, Harness, MEMBER_UPDATED, PUBLIC, READ_TOOLS, TE_UPDATED, WRITE_TOOLS, DESTRUCTIVE_TOOLS, TWO_PHASE_TOOLS } from "./harness.js";
 
 const PROD = { MCP_PATH: "/custom-mcp", AUTH_PATH: "/custom-mcp-auth" };
 const WRITE = "openproject:read openproject:write";
@@ -59,6 +59,8 @@ describe("write scope: discovery, consent and token scope", () => {
         assert.equal(t.annotations.readOnlyHint, false, t.name);
         assert.equal(t.inputSchema.additionalProperties, false, `${t.name} schema must be strict`);
       }
+      assert.equal(t.inputSchema.properties?.confirm, undefined, `${t.name} must not take a model-supplied confirm phrase`);
+      assert.equal(Boolean(t.inputSchema.properties?.confirm_token), TWO_PHASE_TOOLS.includes(t.name), `${t.name} confirm_token`);
     }
   });
 
@@ -289,13 +291,14 @@ describe("write tools against OpenProject (user token, permissions, conflicts, v
     assert.deepEqual(JSON.parse(lastMutation().body), { status: "closed" });
   });
 
-  it("project membership: add/update within a project; global memberships refused", async () => {
-    const add = await h.tool(at, "add_project_member", { project: "demo", principal: 55, roles: [3], notificationMessage: "welcome" });
+  it("project membership: add/update within a project (two-phase); global memberships refused", async () => {
+    const { preview, exec: add } = await h.confirmed(at, "add_project_member", { project: "demo", principal: 55, roles: [3], notificationMessage: "welcome" });
+    assert.match(preview.sc.summary, /Add user #55 to project demo/);
     assert.equal(add.isError, false, add.text);
     const b = JSON.parse(lastMutation().body);
     assert.deepEqual(b._links, { project: { href: "/api/v3/projects/1" }, principal: { href: "/api/v3/users/55" }, roles: [{ href: "/api/v3/roles/3" }] });
     assert.deepEqual(b._meta, { sendNotifications: true, notificationMessage: { raw: "welcome" } });
-    const upd = await h.tool(at, "update_project_member_roles", { membershipId: 30, expectedUpdatedAt: MEMBER_UPDATED, roles: [3, 4] });
+    const { exec: upd } = await h.confirmed(at, "update_project_member_roles", { membershipId: 30, expectedUpdatedAt: MEMBER_UPDATED, roles: [3, 4] });
     assert.equal(upd.isError, false, upd.text);
     assert.deepEqual(upd.sc.roles.map((r: any) => r.id), [3, 4]);
     const n = h.mutations().length;
@@ -413,29 +416,32 @@ describe("destructive tools (opt-in)", () => {
     }
   });
 
-  it("delete_work_package needs the exact confirm phrase and a current lockVersion", async () => {
-    const noConfirm = await h.tool(at, "delete_work_package", { id: 7, lockVersion: 3, confirm: "yes" });
-    assert.match(noConfirm.text, /confirm to exactly "delete work package #7"/);
-    const stale = await h.tool(at, "delete_work_package", { id: 7, lockVersion: 2, confirm: "delete work package #7" });
+  it("delete_work_package is two-phase, checks lockVersion in both phases and rejects the old fixed confirm phrase", async () => {
+    const legacy = await h.tool(at, "delete_work_package", { id: 7, lockVersion: 3, confirm: "delete work package #7" });
+    assert.equal(legacy.isError, true, "the removed `confirm` argument is rejected by the strict schema");
+    const fake = await h.tool(at, "delete_work_package", { id: 7, lockVersion: 3, confirm_token: "delete work package #7" });
+    assert.match(fake.text, /confirm_token is invalid/);
+    const stale = await h.tool(at, "delete_work_package", { id: 7, lockVersion: 2 });
     assert.match(stale.text, /^Conflict/);
     assert.deepEqual(h.mutations(), []);
-    const forbidden = await h.tool(at, "delete_work_package", { id: 8, lockVersion: 1, confirm: "delete work package #8" });
+    const { exec: forbidden } = await h.confirmed(at, "delete_work_package", { id: 8, lockVersion: 1 });
     assert.match(forbidden.text, /HTTP 403/);
-    const okr = await h.tool(at, "delete_work_package", { id: 7, lockVersion: 3, confirm: "delete work package #7" });
+    const { preview, exec: okr } = await h.confirmed(at, "delete_work_package", { id: 7, lockVersion: 3 });
+    assert.match(preview.sc.summary, /Permanently delete work package #7 "Fix login"/);
     assert.equal(okr.isError, false, okr.text);
     assert.equal(h.state.wps.has(7), false);
   });
 
-  it("other deletes are precondition + confirm guarded; own and global memberships are protected", async () => {
-    assert.equal((await h.tool(at, "delete_attachment", { attachmentId: 11, confirm: "delete attachment #11" })).isError, false);
-    assert.equal((await h.tool(at, "delete_time_entry", { id: 70, expectedUpdatedAt: TE_UPDATED, confirm: "delete time entry #70" })).isError, false);
-    assert.match((await h.tool(at, "delete_time_entry", { id: 70, expectedUpdatedAt: "2020-01-01T00:00:00Z", confirm: "delete time entry #70" })).text, /^Conflict/);
-    assert.equal((await h.tool(at, "delete_version", { id: 4, expectedUpdatedAt: "2026-11-02T00:00:00Z", confirm: "delete version #4" })).isError, false);
-    const own = await h.tool(at, "remove_project_member", { membershipId: 32, expectedUpdatedAt: MEMBER_UPDATED, confirm: "remove membership #32" });
+  it("other deletes are precondition + two-phase guarded; own and global memberships are protected", async () => {
+    assert.equal((await h.confirmed(at, "delete_attachment", { attachmentId: 11 })).exec.isError, false);
+    assert.equal((await h.confirmed(at, "delete_time_entry", { id: 70, expectedUpdatedAt: TE_UPDATED })).exec.isError, false);
+    assert.match((await h.tool(at, "delete_time_entry", { id: 70, expectedUpdatedAt: "2020-01-01T00:00:00Z" })).text, /^Conflict/);
+    assert.equal((await h.confirmed(at, "delete_version", { id: 4, expectedUpdatedAt: "2026-11-02T00:00:00Z" })).exec.isError, false);
+    const own = await h.tool(at, "remove_project_member", { membershipId: 32, expectedUpdatedAt: MEMBER_UPDATED });
     assert.match(own.text, /your own project membership/);
-    const global = await h.tool(at, "remove_project_member", { membershipId: 31, expectedUpdatedAt: MEMBER_UPDATED, confirm: "remove membership #31" });
+    const global = await h.tool(at, "remove_project_member", { membershipId: 31, expectedUpdatedAt: MEMBER_UPDATED });
     assert.match(global.text, /global/);
-    const okr = await h.tool(at, "remove_project_member", { membershipId: 30, expectedUpdatedAt: MEMBER_UPDATED, confirm: "remove membership #30" });
+    const okr = (await h.confirmed(at, "remove_project_member", { membershipId: 30, expectedUpdatedAt: MEMBER_UPDATED })).exec;
     assert.equal(okr.isError, false, okr.text);
     assert.deepEqual(h.mutations().map((c) => `${c.method} ${c.path}`), [
       "DELETE /api/v3/attachments/11",
@@ -443,6 +449,15 @@ describe("destructive tools (opt-in)", () => {
       "DELETE /api/v3/versions/4",
       "DELETE /api/v3/memberships/30",
     ]);
+  });
+
+  it("a token for one delete cannot delete a different resource", async () => {
+    const p = await h.tool(at, "delete_attachment", { attachmentId: 11 });
+    const other = await h.tool(at, "delete_attachment", { attachmentId: 12, confirm_token: p.sc.confirm_token });
+    assert.match(other.text, /confirm_token is invalid/);
+    const again = await h.tool(at, "delete_attachment", { attachmentId: 11, confirm_token: p.sc.confirm_token });
+    assert.match(again.text, /confirm_token is invalid/, "a token presented once (even mismatched) is spent");
+    assert.deepEqual(h.mutations(), []);
   });
 });
 

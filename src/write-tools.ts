@@ -20,6 +20,7 @@ import {
   ToolInputError,
 } from "./hal.js";
 import { registerGenericWriteTool } from "./api-tools.js";
+import { CONFIRM_REFUSED, type ConfirmTokenStore } from "./confirm.js";
 import type { Logger } from "./log.js";
 import { type ApiRequest, type OpenProjectClient, UpstreamApiError, UpstreamAuthError, UpstreamConflictError } from "./openproject.js";
 
@@ -32,7 +33,11 @@ import { type ApiRequest, type OpenProjectClient, UpstreamApiError, UpstreamAuth
  *   Resources without lockVersion require `expectedUpdatedAt` and are re-read before changing.
  * - No dedicated system/global administration tools (users, groups, global roles, settings, project archive/delete).
  *   The generic openproject_api_write tool (api-tools.ts) covers the rest of API v3 under its own path policy.
- * - Irreversible deletes are registered only when ENABLE_DESTRUCTIVE_TOOLS is on and need `confirm`.
+ * - High-impact changes (project create/update, membership changes, every delete) are two-phase: a call without
+ *   `confirm_token` only validates and returns a preview plus a server-issued, single-use token bound to
+ *   (user, tool, method, path, canonical body); only an identical repeat call carrying that token executes.
+ *   There is no fixed/derivable confirm phrase. Low-impact work-package-level changes execute directly.
+ * - Irreversible deletes are registered only when ENABLE_DESTRUCTIVE_TOOLS is on.
  * - Every mutation emits one audit log line with ids, field *names* and outcome; never values or content.
  */
 
@@ -42,7 +47,97 @@ export interface WriteDeps {
   log: Logger;
   cfg: Config;
   guard: WriteGuard;
+  confirms: ConfirmTokenStore;
   run: Runner;
+}
+
+export type Mutate = (
+  tool: string,
+  target: Record<string, unknown>,
+  fields: string[],
+  fn: () => Promise<unknown>,
+  okOutcome?: string,
+) => Promise<CallToolResult>;
+
+/** Optional `confirm_token` argument of every two-phase tool. */
+export const confirmTokenArg = z
+  .string()
+  .min(1)
+  .max(200)
+  .optional()
+  .describe(
+    "Omit on the first call: the server then only previews the change and returns a single-use confirm_token. " +
+      "Pass that exact token (with otherwise identical arguments) only after the user approved the preview. Never invent one.",
+  );
+
+/** What a two-phase tool executes, prepared identically in both phases. */
+export interface PreparedChange {
+  method: "POST" | "PATCH" | "DELETE";
+  /** Normalized path below /api/v3. */
+  path: string;
+  /** Upstream request body (bound into the token and shown in the preview). */
+  body?: unknown;
+  /** Human-readable description of the effect. */
+  summary: string;
+  /** Extra facts for the preview (current values etc.). */
+  details?: Record<string, unknown>;
+  execute: () => Promise<unknown>;
+}
+
+/**
+ * Runs a high-impact change in two phases. Without a token: prepare (validation and read-only precondition
+ * checks), issue a token, return the preview; nothing is mutated. With a token: prepare again from the new
+ * call's arguments, consume the token against that exact binding, then execute.
+ */
+export function makeTwoPhase(d: WriteDeps, mutate: Mutate) {
+  const { confirms, ctx } = d;
+  return (
+    tool: string,
+    target: Record<string, unknown>,
+    fields: string[],
+    args: Record<string, unknown>,
+    prepare: () => Promise<PreparedChange>,
+  ): Promise<CallToolResult> => {
+    const { confirm_token: token, ...bound } = args as { confirm_token?: string };
+    const binding = (p: PreparedChange) => ({ userId: ctx.userId, tool, method: p.method, path: p.path, body: { args: bound, request: p.body ?? null } });
+    if (token === undefined) {
+      return mutate(
+        tool,
+        target,
+        fields,
+        async () => {
+          const p = await prepare();
+          const t = confirms.issue(binding(p));
+          return {
+            status: "confirmation_required",
+            executed: false,
+            dryRun: true,
+            tool,
+            request: { method: p.method, path: "/api/v3" + p.path, ...(p.body !== undefined ? { body: p.body } : {}) },
+            summary: p.summary,
+            ...(p.details ? { details: p.details } : {}),
+            confirm_token: t.token,
+            expiresAt: t.expiresAt,
+            next:
+              `Nothing has been changed. Show this preview to the user. Only if the user explicitly approves, call ${tool} again with exactly ` +
+              `the same arguments plus confirm_token (single use, valid ${t.ttlSeconds}s). Any change to the arguments needs a new preview.`,
+          };
+        },
+        "preview",
+      );
+    }
+    return mutate(tool, target, fields, async () => {
+      let p: PreparedChange;
+      try {
+        p = await prepare();
+      } catch (e) {
+        confirms.revoke(token);
+        throw e;
+      }
+      if (!confirms.consume(token, binding(p))) throw new ToolInputError(CONFIRM_REFUSED);
+      return p.execute();
+    });
+  };
 }
 
 /** Per-user sliding-window mutation budget (in-memory, per process). */
@@ -129,15 +224,10 @@ const ANN = {
 const api = (coll: string, v: number | string) => `/api/v3/${coll}/${v}`;
 
 /** Audited, rate-limited mutation. `target` holds ids only; `fields` holds attribute names only. */
-export function makeMutate(d: WriteDeps) {
+export function makeMutate(d: WriteDeps): Mutate {
   const { ctx, log, cfg, guard, run } = d;
   const uid = ctx.userId;
-  return (
-    tool: string,
-    target: Record<string, unknown>,
-    fields: string[],
-    fn: () => Promise<unknown>,
-  ): Promise<CallToolResult> =>
+  return (tool, target, fields, fn, okOutcome = "ok") =>
     run(tool, async () => {
       const started = Date.now();
       const base = { tool, user_id: uid, client_id: ctx.clientId, target, fields };
@@ -147,7 +237,7 @@ export function makeMutate(d: WriteDeps) {
       }
       try {
         const out = await fn();
-        log.info("audit", { ...base, outcome: "ok", ms: Date.now() - started });
+        log.info("audit", { ...base, outcome: okOutcome, ms: Date.now() - started });
         return out;
       } catch (e) {
         const outcome =
@@ -173,6 +263,7 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
   const notifyQ = (n: boolean) => ({ notify: n ? "true" : "false" });
 
   const mutate = makeMutate(d);
+  const twoPhase = makeTwoPhase(d, mutate);
 
   const tool = (
     name: string,
@@ -206,10 +297,6 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
     } catch (e) {
       return reject(tool, e);
     }
-  };
-
-  const requireConfirm = (confirm: string, expected: string) => {
-    if (confirm !== expected) throw new ToolInputError(`Refused: set confirm to exactly "${expected}" to perform this irreversible action.`);
   };
 
   const wpPayload = (a: Record<string, any>) => {
@@ -644,7 +731,7 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
     },
   );
 
-  // ======================= project membership =======================
+  // ======================= project membership (two-phase) =======================
 
   /** Membership must belong to a project: global (system-role) memberships are administration and out of scope. */
   const projectMembership = async (mid: number, expected: string): Promise<Hal> => {
@@ -652,11 +739,17 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
     if (!m._links?.project?.href) throw new ToolInputError("Refused: global (non-project) memberships are system administration and not supported.");
     return m;
   };
+  const memberFacts = (m: Hal) => ({
+    project: m._links?.project?.title ?? m._links?.project?.href ?? null,
+    principal: m._links?.principal?.title ?? m._links?.principal?.href ?? null,
+    currentRoles: (Array.isArray(m._links?.roles) ? m._links.roles : []).map((r: Hal) => r?.title ?? r?.href),
+  });
 
   tool(
     "add_project_member",
     "Add project member",
-    "Add a user or group to a project with the given roles. Needs the 'manage members' permission in that project.",
+    "Add a user or group to a project with the given roles. Needs the 'manage members' permission in that project. " +
+      "Two-phase: the first call (no confirm_token) only previews and returns a confirm_token; repeat with it after the user approves.",
     {
       project: projectRef,
       principal: id("User or group"),
@@ -664,10 +757,11 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
       roles: roleIds,
       notificationMessage: text(2000).optional(),
       sendNotification: z.boolean().default(true),
+      confirm_token: confirmTokenArg,
     },
     ANN.create,
     (a) =>
-      mutate("add_project_member", { project: a.project, principal: a.principal, roles: a.roles }, ["membership"], async () => {
+      twoPhase("add_project_member", { project: a.project, principal: a.principal, roles: a.roles }, ["membership"], a, async () => {
         const pid = await resolveProjectId(op, uid, a.project);
         const body: Hal = {
           _links: {
@@ -677,26 +771,38 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
           },
           _meta: { sendNotifications: a.sendNotification, ...(a.notificationMessage ? { notificationMessage: { raw: a.notificationMessage } } : {}) },
         };
-        return mapMembership(await call({ method: "POST", path: "/memberships", json: body }));
+        return {
+          method: "POST",
+          path: "/memberships",
+          body,
+          summary: `Add ${a.principalType} #${a.principal} to project ${a.project} (#${pid}) with role ids ${a.roles.join(", ")}.`,
+          execute: async () => mapMembership(await call({ method: "POST", path: "/memberships", json: body })),
+        };
       }),
   );
 
   tool(
     "update_project_member_roles",
     "Change member roles",
-    "Replace the roles of a project membership. Requires the updatedAt you last read (precondition).",
-    { membershipId: id("Membership"), expectedUpdatedAt, roles: roleIds },
+    "Replace the roles of a project membership. Requires the updatedAt you last read (precondition). Two-phase (preview, then confirm_token).",
+    { membershipId: id("Membership"), expectedUpdatedAt, roles: roleIds, confirm_token: confirmTokenArg },
     ANN.update,
     (a) =>
-      mutate("update_project_member_roles", { membership: a.membershipId, roles: a.roles }, ["roles"], async () => {
-        await projectMembership(a.membershipId, a.expectedUpdatedAt);
-        return mapMembership(
-          await call({ method: "PATCH", path: `/memberships/${a.membershipId}`, json: { _links: { roles: a.roles.map((r: number) => ({ href: api("roles", r) })) } } }),
-        );
+      twoPhase("update_project_member_roles", { membership: a.membershipId, roles: a.roles }, ["roles"], a, async () => {
+        const m = await projectMembership(a.membershipId, a.expectedUpdatedAt);
+        const body = { _links: { roles: a.roles.map((r: number) => ({ href: api("roles", r) })) } };
+        return {
+          method: "PATCH",
+          path: `/memberships/${a.membershipId}`,
+          body,
+          summary: `Replace the roles of membership #${a.membershipId} with role ids ${a.roles.join(", ")}.`,
+          details: memberFacts(m),
+          execute: async () => mapMembership(await call({ method: "PATCH", path: `/memberships/${a.membershipId}`, json: body })),
+        };
       }),
   );
 
-  // ======================= projects =======================
+  // ======================= projects (two-phase) =======================
 
   const projectStatus = z.enum(["on_track", "at_risk", "off_track", "not_started", "finished", "discontinued"]);
   const projectFieldShape = {
@@ -725,7 +831,8 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
   tool(
     "create_project",
     "Create project",
-    "Create a project (optionally as a subproject). Needs OpenProject's 'create project' (or 'add subproject' on the parent) permission. Archiving and deleting projects are not offered here.",
+    "Create a project (optionally as a subproject). Needs OpenProject's 'create project' (or 'add subproject' on the parent) permission. " +
+      "Two-phase: the first call (no confirm_token) only previews; repeat with the returned confirm_token after the user approves. Archiving and deleting projects are not offered here.",
     {
       name: nonBlank(255),
       identifier: z
@@ -734,27 +841,44 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
         .optional()
         .describe("URL identifier; OpenProject derives one from the name when omitted"),
       ...projectFieldShape,
+      confirm_token: confirmTokenArg,
     },
     ANN.create,
     (a) =>
-      mutate("create_project", { parent: a.parent ?? null }, projectFields(a), async () =>
-        mapProject(await call({ method: "POST", path: "/projects", json: await projectPayload(a) })),
-      ),
+      twoPhase("create_project", { parent: a.parent ?? null }, projectFields(a), a, async () => {
+        const body = await projectPayload(a);
+        return {
+          method: "POST",
+          path: "/projects",
+          body,
+          summary: `Create project "${a.name}"${a.identifier ? ` (${a.identifier})` : ""}${a.parent ? ` under ${a.parent}` : " at top level"}${a.public ? ", public" : ""}.`,
+          execute: async () => mapProject(await call({ method: "POST", path: "/projects", json: body })),
+        };
+      }),
   );
 
   tool(
     "update_project",
     "Update project",
-    "Change name, description, visibility, parent or status of a project. Requires the updatedAt you last read from get_project (precondition). Needs 'edit project' permission.",
-    { project: projectRef, expectedUpdatedAt, name: nonBlank(255).optional(), ...projectFieldShape },
+    "Change name, description, visibility, parent or status of a project. Requires the updatedAt you last read from get_project (precondition). Needs 'edit project' permission. " +
+      "Two-phase (preview, then confirm_token).",
+    { project: projectRef, expectedUpdatedAt, name: nonBlank(255).optional(), ...projectFieldShape, confirm_token: confirmTokenArg },
     ANN.update,
     (a) => {
       const fields = projectFields(a);
       if (!fields.length) return nothing("update_project");
-      return mutate("update_project", { project: a.project }, fields, async () => {
+      return twoPhase("update_project", { project: a.project }, fields, a, async () => {
         const pid = await resolveProjectId(op, uid, a.project);
-        await assertUnchanged(`/projects/${pid}`, a.expectedUpdatedAt, `project ${a.project}`);
-        return mapProject(await call({ method: "PATCH", path: `/projects/${pid}`, json: await projectPayload(a) }));
+        const cur = await assertUnchanged(`/projects/${pid}`, a.expectedUpdatedAt, `project ${a.project}`);
+        const body = await projectPayload(a);
+        return {
+          method: "PATCH",
+          path: `/projects/${pid}`,
+          body,
+          summary: `Update project ${cur.name ?? a.project} (#${pid}): ${fields.join(", ")}.`,
+          details: { currentName: cur.name ?? null, currentIdentifier: cur.identifier ?? null },
+          execute: async () => mapProject(await call({ method: "PATCH", path: `/projects/${pid}`, json: body })),
+        };
       });
     },
   );
@@ -774,92 +898,125 @@ export function registerWriteTools(server: McpServer, d: WriteDeps): void {
       }),
   );
 
-  // ======================= generic API v3 (escape hatch) =======================
+  // ======================= generic API v3 (allowlisted escape hatch) =======================
 
-  if (cfg.enableGenericApiTools) registerGenericWriteTool(server, d, mutate);
+  if (cfg.enableGenericApiTools) registerGenericWriteTool(server, d, mutate, twoPhase);
 
-  // ======================= irreversible (opt-in) =======================
+  // ======================= irreversible (opt-in, two-phase) =======================
 
   if (!cfg.enableDestructiveTools) return;
 
-  const confirmArg = z.string().max(100).describe("Must equal the exact phrase given in the description");
+  const TWO_PHASE = " Two-phase: the first call (no confirm_token) only previews and returns a confirm_token; repeat the identical call with it after the user approves.";
 
   tool(
     "delete_work_package",
     "Delete work package (irreversible)",
-    'Permanently delete a work package and its children, journals and attachments. Requires its current lockVersion and confirm = "delete work package #<id>".',
-    { id: id("Work package"), lockVersion, confirm: confirmArg },
+    "Permanently delete a work package and its children, journals and attachments. Requires its current lockVersion." + TWO_PHASE,
+    { id: id("Work package"), lockVersion, confirm_token: confirmTokenArg },
     ANN.remove,
     (a) =>
-      mutate("delete_work_package", { work_package: a.id }, ["delete"], async () => {
-        requireConfirm(a.confirm, `delete work package #${a.id}`);
+      twoPhase("delete_work_package", { work_package: a.id }, ["delete"], a, async () => {
         const cur = await get(`/work_packages/${a.id}`);
         if (cur.lockVersion !== a.lockVersion) {
-          throw new UpstreamConflictError(`Conflict: work package #${a.id} changed since you read it (lockVersion). Re-read it and confirm again.`);
+          throw new UpstreamConflictError(`Conflict: work package #${a.id} changed since you read it (lockVersion). Re-read it and preview again.`);
         }
-        await call({ method: "DELETE", path: `/work_packages/${a.id}` });
-        return { workPackageDeleted: a.id };
+        return {
+          method: "DELETE",
+          path: `/work_packages/${a.id}`,
+          summary: `Permanently delete work package #${a.id} "${cur.subject ?? ""}" including its children, journals and attachments.`,
+          details: { project: cur._links?.project?.title ?? null, subject: cur.subject ?? null },
+          execute: async () => {
+            await call({ method: "DELETE", path: `/work_packages/${a.id}` });
+            return { workPackageDeleted: a.id };
+          },
+        };
       }),
   );
 
   tool(
     "delete_attachment",
     "Delete attachment (irreversible)",
-    'Permanently delete an attachment. confirm must equal "delete attachment #<id>".',
-    { attachmentId: id("Attachment"), confirm: confirmArg },
+    "Permanently delete an attachment." + TWO_PHASE,
+    { attachmentId: id("Attachment"), confirm_token: confirmTokenArg },
     ANN.remove,
     (a) =>
-      mutate("delete_attachment", { attachment: a.attachmentId }, ["delete"], async () => {
-        requireConfirm(a.confirm, `delete attachment #${a.attachmentId}`);
-        await call({ method: "DELETE", path: `/attachments/${a.attachmentId}` });
-        return { attachmentDeleted: a.attachmentId };
+      twoPhase("delete_attachment", { attachment: a.attachmentId }, ["delete"], a, async () => {
+        const cur = await get(`/attachments/${a.attachmentId}`);
+        return {
+          method: "DELETE",
+          path: `/attachments/${a.attachmentId}`,
+          summary: `Permanently delete attachment #${a.attachmentId} "${cur.fileName ?? ""}".`,
+          execute: async () => {
+            await call({ method: "DELETE", path: `/attachments/${a.attachmentId}` });
+            return { attachmentDeleted: a.attachmentId };
+          },
+        };
       }),
   );
 
   tool(
     "delete_time_entry",
     "Delete time entry (irreversible)",
-    'Delete a time entry. Requires the updatedAt you last read and confirm = "delete time entry #<id>".',
-    { id: id("Time entry"), expectedUpdatedAt, confirm: confirmArg },
+    "Delete a time entry. Requires the updatedAt you last read." + TWO_PHASE,
+    { id: id("Time entry"), expectedUpdatedAt, confirm_token: confirmTokenArg },
     ANN.remove,
     (a) =>
-      mutate("delete_time_entry", { time_entry: a.id }, ["delete"], async () => {
-        requireConfirm(a.confirm, `delete time entry #${a.id}`);
+      twoPhase("delete_time_entry", { time_entry: a.id }, ["delete"], a, async () => {
         await assertUnchanged(`/time_entries/${a.id}`, a.expectedUpdatedAt, `time entry #${a.id}`);
-        await call({ method: "DELETE", path: `/time_entries/${a.id}` });
-        return { timeEntryDeleted: a.id };
+        return {
+          method: "DELETE",
+          path: `/time_entries/${a.id}`,
+          summary: `Delete time entry #${a.id}.`,
+          execute: async () => {
+            await call({ method: "DELETE", path: `/time_entries/${a.id}` });
+            return { timeEntryDeleted: a.id };
+          },
+        };
       }),
   );
 
   tool(
     "delete_version",
     "Delete version (irreversible)",
-    'Delete a version (OpenProject refuses while work packages use it). Requires the updatedAt you last read and confirm = "delete version #<id>".',
-    { id: id("Version"), expectedUpdatedAt, confirm: confirmArg },
+    "Delete a version (OpenProject refuses while work packages use it). Requires the updatedAt you last read." + TWO_PHASE,
+    { id: id("Version"), expectedUpdatedAt, confirm_token: confirmTokenArg },
     ANN.remove,
     (a) =>
-      mutate("delete_version", { version: a.id }, ["delete"], async () => {
-        requireConfirm(a.confirm, `delete version #${a.id}`);
-        await assertUnchanged(`/versions/${a.id}`, a.expectedUpdatedAt, `version #${a.id}`);
-        await call({ method: "DELETE", path: `/versions/${a.id}` });
-        return { versionDeleted: a.id };
+      twoPhase("delete_version", { version: a.id }, ["delete"], a, async () => {
+        const cur = await assertUnchanged(`/versions/${a.id}`, a.expectedUpdatedAt, `version #${a.id}`);
+        return {
+          method: "DELETE",
+          path: `/versions/${a.id}`,
+          summary: `Delete version #${a.id} "${cur.name ?? ""}".`,
+          execute: async () => {
+            await call({ method: "DELETE", path: `/versions/${a.id}` });
+            return { versionDeleted: a.id };
+          },
+        };
       }),
   );
 
   tool(
     "remove_project_member",
     "Remove project member (irreversible)",
-    'Remove a membership from a project. You cannot remove your own membership here. Requires the updatedAt you last read and confirm = "remove membership #<id>".',
-    { membershipId: id("Membership"), expectedUpdatedAt, confirm: confirmArg },
+    "Remove a membership from a project. You cannot remove your own membership here. Requires the updatedAt you last read." + TWO_PHASE,
+    { membershipId: id("Membership"), expectedUpdatedAt, confirm_token: confirmTokenArg },
     ANN.remove,
     (a) =>
-      mutate("remove_project_member", { membership: a.membershipId }, ["delete"], async () => {
-        requireConfirm(a.confirm, `remove membership #${a.membershipId}`);
+      twoPhase("remove_project_member", { membership: a.membershipId }, ["delete"], a, async () => {
         const m = await projectMembership(a.membershipId, a.expectedUpdatedAt);
         const principal = String(m._links?.principal?.href ?? "");
         if (principal === api("users", uid)) throw new ToolInputError("Refused: removing your own project membership is not supported via MCP.");
-        await call({ method: "DELETE", path: `/memberships/${a.membershipId}` });
-        return { membershipRemoved: a.membershipId };
+        return {
+          method: "DELETE",
+          path: `/memberships/${a.membershipId}`,
+          summary: `Remove membership #${a.membershipId} from its project.`,
+          details: memberFacts(m),
+          execute: async () => {
+            await call({ method: "DELETE", path: `/memberships/${a.membershipId}` });
+            return { membershipRemoved: a.membershipId };
+          },
+        };
       }),
   );
 }

@@ -7,6 +7,7 @@ import { now, Store } from "./db.js";
 import type { Logger } from "./log.js";
 import { authorizationServerMetadata, createOAuthRouter, normalizeResource, protectedResourceMetadata, READ_SCOPE, supportedScopes } from "./oauth.js";
 import { OpenProjectClient } from "./openproject.js";
+import { ConfirmTokenStore } from "./confirm.js";
 import { buildMcpServer, SERVER_INFO } from "./tools.js";
 import { WriteGuard } from "./write-tools.js";
 
@@ -15,18 +16,22 @@ export interface AppDeps {
   store: Store;
   log: Logger;
   fetchImpl?: typeof fetch;
+  /** Two-phase confirmation token store (tests inject one with a controllable clock). */
+  confirmTokens?: ConfirmTokenStore;
 }
 
 function normHost(h: string | undefined): string {
   return (h ?? "").toLowerCase().replace(/:(80|443)$/, "");
 }
 
-export function createApp({ cfg, store, log, fetchImpl }: AppDeps) {
+export function createApp({ cfg, store, log, fetchImpl, confirmTokens }: AppDeps) {
   const app = express();
   const u = urls(cfg);
   const op = new OpenProjectClient(cfg, store, log, fetchImpl);
   const allowedHosts = new Set(cfg.allowedHosts.map(normHost));
   const writeGuard = new WriteGuard(cfg.writeRateLimitPerMinute);
+  // One store per process, shared by every (stateless) MCP request so phase 2 can find phase 1's token.
+  const confirms = confirmTokens ?? new ConfirmTokenStore(cfg.confirmTokenTtlSec * 1000);
 
   app.disable("x-powered-by");
   app.set("trust proxy", cfg.trustProxy);
@@ -129,7 +134,7 @@ export function createApp({ cfg, store, log, fetchImpl }: AppDeps) {
       op,
       { userId: res.locals.userId as string, clientId: res.locals.clientId as string, scope: res.locals.scope as string },
       log,
-      { cfg, writeGuard },
+      { cfg, writeGuard, confirms },
     );
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {

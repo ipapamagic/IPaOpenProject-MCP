@@ -86,6 +86,30 @@ Deployment requirements for the later deploy stage (nothing here was applied to 
   get `list_notifications` and `openproject_api_get`.
 - Post-deploy check: `tools/list` with a write token includes `openproject_api_write`; an unauthenticated
   `POST /mcp/` still reaches OpenProject (not this service).
+- Superseded by v0.4.0 below: the generic tools are now **off by default** and `ENABLE_ADMIN_API_PATHS` is gone.
+
+## Safety hardening (v0.4.0)
+
+Deployment requirements (nothing here was applied to Futron by this change):
+
+- **OpenProject OAuth application: no change. nginx: no change.** `/mcp` stays OpenProject's native route.
+- **`.env` — check before recreating:**
+  - Remove `ENABLE_ADMIN_API_PATHS` if present (`true` now **fails startup**; `false` is tolerated).
+  - `ENABLE_GENERIC_API_TOOLS` now defaults to **`false`**. For the full operation set IPa asked for
+    (allowlisted generic project/work-package writes incl. project copy/archive), set
+    `ENABLE_GENERIC_API_TOOLS=true`. Leaving it unset keeps only the dedicated tools.
+  - Full-write configuration: `ENABLE_WRITE_TOOLS=true` (default), `ENABLE_GENERIC_API_TOOLS=true`,
+    optional `ENABLE_DESTRUCTIVE_TOOLS=true` only if IPa explicitly wants deletes,
+    optional `CONFIRM_TOKEN_TTL_SECONDS` (default 300).
+- **Behaviour change for clients:** `create_project`, `update_project`, `add_project_member`,
+  `update_project_member_roles`, all deletes and the generic high-impact targets now answer the first call
+  with a preview + `confirm_token`; the client repeats the identical call with the token. The old `confirm`
+  argument no longer exists (strict schemas reject it).
+- Tokens live in process memory: run a **single replica** (as today); a container restart invalidates
+  outstanding previews (fail closed).
+- Post-deploy check: `create_project` without `confirm_token` returns `status: "confirmation_required"` and
+  creates nothing; `openproject_api_write` `POST /api/v3/storages` is refused with "not on this MCP server's
+  write allowlist".
 
 ## Verify
 

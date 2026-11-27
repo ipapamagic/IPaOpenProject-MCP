@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { createServer, request as httpRequest, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createApp } from "../src/app.js";
+import { ConfirmTokenStore } from "../src/confirm.js";
 import { loadConfig, type Config } from "../src/config.js";
 import { Store } from "../src/db.js";
 import { createLogger } from "../src/log.js";
@@ -142,15 +143,20 @@ export const READ_TOOLS = [
   "get_current_user", "get_project", "get_work_package", "list_available_assignees", "list_priorities", "list_project_categories",
   "list_project_members", "list_project_versions", "list_projects", "list_roles", "list_statuses", "list_time_entries", "list_types",
   "list_work_package_activities", "list_work_package_attachments", "list_work_package_relations", "list_work_package_watchers",
-  "list_notifications", "openproject_api_get", "search_principals", "search_work_packages",
+  "list_notifications", "search_principals", "search_work_packages",
 ].sort();
+/** Generic tools: only registered with ENABLE_GENERIC_API_TOOLS=true (default off). */
+export const GENERIC_READ_TOOLS = ["openproject_api_get"];
+export const GENERIC_WRITE_TOOLS = ["openproject_api_write"];
 export const WRITE_TOOLS = [
   "add_project_member", "add_work_package_comment", "add_work_package_watcher", "assign_work_package", "change_work_package_status",
   "create_time_entry", "create_version", "create_work_package", "create_work_package_relation", "delete_work_package_relation",
   "get_work_package_allowed_values", "list_time_entry_activities", "remove_work_package_watcher", "update_project_member_roles",
   "update_time_entry", "update_version", "update_work_package", "update_work_package_comment", "upload_work_package_attachment",
-  "create_project", "update_project", "set_notification_read", "openproject_api_write",
+  "create_project", "update_project", "set_notification_read",
 ];
+/** Dedicated tools that are two-phase (preview + server-issued confirm_token). */
+export const TWO_PHASE_TOOLS = ["add_project_member", "update_project_member_roles", "create_project", "update_project"];
 export const DESTRUCTIVE_TOOLS = ["delete_attachment", "delete_time_entry", "delete_version", "delete_work_package", "remove_project_member"];
 
 export const HOST = "op.example.test";
@@ -169,6 +175,9 @@ export class Harness {
   state: MockState = { codes: new Map(), access: new Map(), refresh: new Map(), apiCalls: [], wps: freshWps(), tokenCalls: [], failRefresh: false };
   logs: string[] = [];
   base = "";
+  /** Added to Date.now() for the confirm-token clock (TTL tests). */
+  clockOffsetMs = 0;
+  confirms!: ConfirmTokenStore;
 
   async start(env: Record<string, string> = {}) {
     this.mock = await startMockOpenProject(this.state);
@@ -188,7 +197,8 @@ export class Harness {
       ...env,
     });
     this.store = new Store(":memory:");
-    const { app } = createApp({ cfg: this.cfg, store: this.store, log: createLogger("debug", (l) => this.logs.push(l)) });
+    this.confirms = new ConfirmTokenStore(this.cfg.confirmTokenTtlSec * 1000, () => Date.now() + this.clockOffsetMs);
+    const { app } = createApp({ cfg: this.cfg, store: this.store, log: createLogger("debug", (l) => this.logs.push(l)), confirmTokens: this.confirms });
     this.app = await new Promise<Server>((r) => {
       const s = app.listen(0, "127.0.0.1", () => r(s));
     });
@@ -366,6 +376,22 @@ export class Harness {
     if (r.json!.error) return { isError: true, text: String(r.json!.error.message), sc: undefined as any };
     const result = r.json!.result;
     return { isError: Boolean(result.isError), text: String(result.content?.[0]?.text ?? ""), sc: result.structuredContent as any };
+  }
+
+  /**
+   * Two-phase helper: preview (asserting nothing is mutated and a token is issued), then execute with the
+   * returned confirm_token and identical arguments. Returns both results.
+   */
+  async confirmed(token: string, name: string, args: Record<string, unknown>) {
+    const before = this.mutations().length;
+    const preview = await this.tool(token, name, args);
+    assert.equal(preview.isError, false, preview.text);
+    assert.equal(preview.sc.status, "confirmation_required", preview.text);
+    assert.equal(preview.sc.executed, false);
+    assert.match(preview.sc.confirm_token, /^opmcp_ct_[A-Za-z0-9_-]{43}$/);
+    assert.equal(this.mutations().length, before, "preview must not mutate upstream");
+    const exec = await this.tool(token, name, { ...args, confirm_token: preview.sc.confirm_token });
+    return { preview, exec };
   }
 
   mutations() {
@@ -553,6 +579,9 @@ function mockWrite(state: MockState, method: string, p: string, raw: string, url
     if (method === "GET") return { status: 200, body: membership(Number(m[1])) };
     if (method === "PATCH") return { status: 200, body: { ...membership(Number(m[1])), _links: { ...membership(Number(m[1]))._links, roles: b._links.roles } } };
     if (method === "DELETE") return { status: 204 };
+  }
+  if (method === "POST" && (m = /^\/projects\/(\w+)\/copy$/.exec(p))) {
+    return { status: 201, body: { _type: "JobStatus", id: 77, status: "in_queue", _links: { self: { href: "/api/v3/job_statuses/77" } } } };
   }
   if (method === "POST" && p === "/projects") {
     if (b.name === "forbidden") return err(403, "MissingPermission", "You are not authorized to access this resource.");

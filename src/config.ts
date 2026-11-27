@@ -40,12 +40,15 @@ export interface Config {
   trustProxy: string | boolean | number;
   /** Offer the openproject:write scope and register mutation tools for tokens holding it. */
   enableWriteTools: boolean;
-  /** Register irreversible delete/remove tools (still require openproject:write + explicit confirm). */
+  /** Register irreversible delete/remove tools (still require openproject:write + a two-phase confirm_token). */
   enableDestructiveTools: boolean;
-  /** Register the generic API v3 tools (openproject_api_get for read, openproject_api_write for write scope). */
+  /**
+   * Register the generic API v3 tools (openproject_api_get for read, openproject_api_write for write scope).
+   * Default off; openproject_api_write is confined to an explicit allowlist of project/work-package endpoints.
+   */
   enableGenericApiTools: boolean;
-  /** Allow openproject_api_write on user/group/placeholder-user administration paths (still needs confirm + OpenProject admin rights). */
-  enableAdminApiPaths: boolean;
+  /** Lifetime of a server-issued two-phase confirm_token, in seconds. */
+  confirmTokenTtlSec: number;
   /** Maximum decoded size of one uploaded attachment, in bytes. */
   maxAttachmentBytes: number;
   /** Per-user mutation budget per minute (in-memory, per process). */
@@ -157,6 +160,14 @@ export function loadConfig(env: Env = process.env): Config {
   const upstreamScope = (env.OPENPROJECT_OAUTH_SCOPE || "api_v3").trim();
   if (!upstreamScope.split(/\s+/).includes("api_v3")) throw new ConfigError("OPENPROJECT_OAUTH_SCOPE must include api_v3");
 
+  // Administration paths are never reachable through the generic write tool any more (default-deny allowlist).
+  // Fail loudly instead of silently ignoring a deployment that still asks for them.
+  if (boolEnv(env, "ENABLE_ADMIN_API_PATHS", false)) {
+    throw new ConfigError("ENABLE_ADMIN_API_PATHS is no longer supported: administration resources are never writable through this MCP server; remove the setting");
+  }
+  const confirmTokenTtlSec = intEnv(env, "CONFIRM_TOKEN_TTL_SECONDS", 300, 30);
+  if (confirmTokenTtlSec > 1800) throw new ConfigError("CONFIRM_TOKEN_TTL_SECONDS must be <= 1800");
+
   const logLevel = (env.LOG_LEVEL ?? "info") as Config["logLevel"];
   if (!["debug", "info", "warn", "error"].includes(logLevel)) throw new ConfigError("LOG_LEVEL invalid");
 
@@ -185,8 +196,8 @@ export function loadConfig(env: Env = process.env): Config {
     trustProxy,
     enableWriteTools: boolEnv(env, "ENABLE_WRITE_TOOLS", true),
     enableDestructiveTools: boolEnv(env, "ENABLE_DESTRUCTIVE_TOOLS", false),
-    enableGenericApiTools: boolEnv(env, "ENABLE_GENERIC_API_TOOLS", true),
-    enableAdminApiPaths: boolEnv(env, "ENABLE_ADMIN_API_PATHS", false),
+    enableGenericApiTools: boolEnv(env, "ENABLE_GENERIC_API_TOOLS", false),
+    confirmTokenTtlSec,
     maxAttachmentBytes,
     writeRateLimitPerMinute: intEnv(env, "WRITE_RATE_LIMIT_PER_MINUTE", 60, 1),
     logLevel,

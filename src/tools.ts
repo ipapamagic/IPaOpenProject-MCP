@@ -28,6 +28,7 @@ import {
   projectRef,
 } from "./hal.js";
 import { registerGenericReadTool } from "./api-tools.js";
+import type { ConfirmTokenStore } from "./confirm.js";
 import type { Logger } from "./log.js";
 import { hasScope, WRITE_SCOPE } from "./oauth.js";
 import type { OpenProjectClient } from "./openproject.js";
@@ -35,7 +36,7 @@ import { registerWriteTools, resolveProjectId, type WriteGuard } from "./write-t
 
 export { mapActivity, mapProject, mapUser, mapWorkPackage } from "./hal.js";
 
-export const SERVER_INFO = { name: "openproject-mcp", version: "0.3.0" };
+export const SERVER_INFO = { name: "openproject-mcp", version: "0.4.0" };
 
 /** Read tools only ever issue GET requests upstream. */
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
@@ -51,6 +52,7 @@ export interface McpContext {
 export interface BuildOptions {
   cfg: Config;
   writeGuard: WriteGuard;
+  confirms: ConfirmTokenStore;
 }
 
 export function writeToolsEnabled(cfg: Config, scope: string): boolean {
@@ -67,7 +69,9 @@ export function buildMcpServer(op: OpenProjectClient, ctx: McpContext, log: Logg
         "Discover with list_projects / search_work_packages, and ids with list_statuses, list_types, list_priorities, " +
         "list_project_versions, list_project_categories, list_available_assignees, get_work_package_allowed_values. " +
         "Every work package change needs the current lockVersion from get_work_package; on a conflict error re-read and retry. " +
-        "For anything without a dedicated tool use openproject_api_get / openproject_api_write (API v3 paths). " +
+        (opts.cfg.enableGenericApiTools ? "For allowlisted project/work-package endpoints without a dedicated tool use openproject_api_get / openproject_api_write (API v3 paths). " : "") +
+        "High-impact changes (projects, memberships, deletes, bulk changes) run in two phases: a first call without confirm_token only previews and returns a server-issued confirm_token; " +
+        "show the preview to the user and repeat the identical call with that confirm_token only after the user explicitly approves. Never invent a confirm_token. " +
         "Only call mutation tools when the user asked for that change."
       : "Read-only access to OpenProject (API v3) as the authorized user. Use list_projects to discover projects and search_work_packages to find work packages. No tool can modify data (re-authorize with the openproject:write scope to enable changes).",
   });
@@ -311,7 +315,7 @@ export function buildMcpServer(op: OpenProjectClient, ctx: McpContext, log: Logg
 
   if (opts.cfg.enableGenericApiTools) registerGenericReadTool(server, { op, userId, run });
 
-  if (canWrite) registerWriteTools(server, { op, ctx, log, cfg: opts.cfg, guard: opts.writeGuard, run });
+  if (canWrite) registerWriteTools(server, { op, ctx, log, cfg: opts.cfg, guard: opts.writeGuard, confirms: opts.confirms, run });
 
   return server;
 }
