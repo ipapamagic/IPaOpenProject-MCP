@@ -211,6 +211,9 @@ class Harness {
     const html = await page.text();
     assert.match(html, /Test Client/);
     assert.equal(page.headers.get("x-frame-options"), "DENY");
+    assert.match(html, /<meta name="color-scheme" content="light">/);
+    assert.match(html, /button\.primary\{color:#ffffff;/);
+    assert.match(html, /<button type="submit" name="decision" value="deny">/);
     const cookie = page.headers.get("set-cookie")!.split(";")[0]!;
     const requestId = /name="request_id" value="([^"]+)"/.exec(html)![1]!;
 

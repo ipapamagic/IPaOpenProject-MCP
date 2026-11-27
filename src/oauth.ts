@@ -121,14 +121,52 @@ function htmlHeaders(res: Response) {
   });
 }
 
+/**
+ * Consent/error page palette. Every foreground/background pair is set explicitly so browser
+ * defaults (dark-mode `ButtonText`, in-app webview themes, iOS button styling) can never leave
+ * button text unreadable. Pairs are checked for WCAG contrast in tests.
+ */
+export const PAGE_COLORS = {
+  pageBg: "#ffffff",
+  text: "#1f2937",
+  muted: "#4b5563",
+  border: "#d1d5db",
+  codeBg: "#f3f4f6",
+  focusRing: "#1e3a8a",
+  secondary: { fg: "#1f2937", bg: "#ffffff", border: "#6b7280" },
+  secondaryHover: { fg: "#111827", bg: "#e5e7eb", border: "#4b5563" },
+  primary: { fg: "#ffffff", bg: "#1d4ed8", border: "#1d4ed8" },
+  primaryHover: { fg: "#ffffff", bg: "#1e40af", border: "#1e40af" },
+  primaryActive: { fg: "#ffffff", bg: "#1e3a8a", border: "#1e3a8a" },
+  disabled: { fg: "#374151", bg: "#e5e7eb", border: "#9ca3af" },
+} as const;
+
+const C = PAGE_COLORS;
+export const PAGE_CSS = `:root{color-scheme:light}
+html,body{background:${C.pageBg};color:${C.text}}
+body{font-family:system-ui,-apple-system,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem}
+.card{border:1px solid ${C.border};border-radius:12px;padding:1.5rem;background:${C.pageBg}}h1{font-size:1.25rem}
+code{background:${C.codeBg};color:${C.text};padding:.1rem .3rem;border-radius:4px;word-break:break-all}
+ul{padding-left:1.2rem}.row{display:flex;flex-wrap:wrap;gap:.75rem;margin-top:1.5rem}
+button{flex:1 1 10rem;min-height:2.75rem;padding:.7rem;border-radius:8px;font:inherit;font-size:1rem;font-weight:600;line-height:1.3;cursor:pointer;
+-webkit-appearance:none;appearance:none;color:${C.secondary.fg};-webkit-text-fill-color:${C.secondary.fg};background:${C.secondary.bg};border:1px solid ${C.secondary.border}}
+button:hover{color:${C.secondaryHover.fg};-webkit-text-fill-color:${C.secondaryHover.fg};background:${C.secondaryHover.bg};border-color:${C.secondaryHover.border}}
+button.primary{color:${C.primary.fg};-webkit-text-fill-color:${C.primary.fg};background:${C.primary.bg};border-color:${C.primary.border}}
+button.primary:hover{color:${C.primaryHover.fg};-webkit-text-fill-color:${C.primaryHover.fg};background:${C.primaryHover.bg};border-color:${C.primaryHover.border}}
+button.primary:active{color:${C.primaryActive.fg};-webkit-text-fill-color:${C.primaryActive.fg};background:${C.primaryActive.bg};border-color:${C.primaryActive.border}}
+button:focus{outline:3px solid ${C.focusRing};outline-offset:2px}
+button:focus:not(:focus-visible){outline:none}
+button:focus-visible{outline:3px solid ${C.focusRing};outline-offset:2px}
+button:disabled,button:disabled:hover,button.primary:disabled,button.primary:disabled:hover{cursor:not-allowed;color:${C.disabled.fg};-webkit-text-fill-color:${C.disabled.fg};background:${C.disabled.bg};border-color:${C.disabled.border}}
+.muted{color:${C.muted};font-size:.875rem}
+@media (forced-colors:active){button,button.primary{forced-color-adjust:auto;border:1px solid ButtonText}button:focus-visible{outline:3px solid Highlight}}`;
+
 function page(res: Response, status: number, title: string, body: string) {
   htmlHeaders(res);
   res.status(status).send(`<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
-<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;color:#1f2937}
-.card{border:1px solid #d1d5db;border-radius:12px;padding:1.5rem}h1{font-size:1.25rem}code{background:#f3f4f6;padding:.1rem .3rem;border-radius:4px;word-break:break-all}
-ul{padding-left:1.2rem}.row{display:flex;gap:.75rem;margin-top:1.5rem}button{flex:1;padding:.7rem;border-radius:8px;border:1px solid #9ca3af;font-size:1rem;cursor:pointer;background:#fff}
-button.primary{background:#1d4ed8;color:#fff;border-color:#1d4ed8}.muted{color:#6b7280;font-size:.875rem}</style></head>
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light">
+<title>${esc(title)}</title>
+<style>${PAGE_CSS}</style></head>
 <body><div class="card">${body}</div></body></html>`);
 }
 
